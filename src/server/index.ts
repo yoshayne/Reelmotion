@@ -56,7 +56,7 @@ function proxyImages<T extends Record<string, unknown>>(row: T, fields: string[]
 }
 import * as email from "./email.js";
 import Stripe from "stripe";
-import { stripe, createCheckoutSession, createPortalSession } from "./stripe.js";
+import { stripe, createCheckoutSession, createPortalSession, TRIAL_DAYS, TRIAL_PROMO_ENDS_AT, isTrialPromoActive } from "./stripe.js";
 import { subscriptionGrantsAccess, userHasAccess, getOptionalUser } from "./access.js";
 import { uploadFile, getPublicUrl, getSignedDownloadUrl, listFiles, logStorageError, STORAGE_VERSION } from "./storage.js";
 import { getCached, invalidateCache, redis } from "./redis.js";
@@ -1012,6 +1012,25 @@ app.get("/api/billing/subscription", clerkAuth, async (c) => {
   return c.json(data);
 });
 
+// One trial per person: anyone who has ever had a Stripe subscription pays from day one.
+async function isTrialEligible(userId: number): Promise<boolean> {
+  if (!isTrialPromoActive()) return false;
+  const prior = await query(
+    "SELECT 1 FROM subscriptions WHERE user_id = $1 AND stripe_subscription_id IS NOT NULL LIMIT 1",
+    [userId]
+  );
+  return prior.rows.length === 0;
+}
+
+app.get("/api/billing/offer", async (c) => {
+  const viewer = await getOptionalUser(c);
+  const eligible = viewer ? await isTrialEligible(viewer.id) : isTrialPromoActive();
+  return c.json({
+    trial_days: eligible ? TRIAL_DAYS : 0,
+    promo_ends_at: TRIAL_PROMO_ENDS_AT.toISOString(),
+  });
+});
+
 app.post("/api/billing/create-checkout-session", clerkAuth, async (c) => {
   const user = c.get("user");
   const body = await c.req.json<{ billingPeriod: "monthly" | "yearly" }>();
@@ -1021,6 +1040,7 @@ app.post("/api/billing/create-checkout-session", clerkAuth, async (c) => {
     [user.id]
   );
   const customerId = existing.rows[0]?.stripe_customer_id;
+  const withTrial = await isTrialEligible(user.id);
 
   // Track attempt
   await query(
@@ -1034,7 +1054,8 @@ app.post("/api/billing/create-checkout-session", clerkAuth, async (c) => {
       user.id,
       user.email,
       body.billingPeriod,
-      customerId
+      customerId,
+      withTrial
     );
     return c.json({ url });
   } catch (err: any) {

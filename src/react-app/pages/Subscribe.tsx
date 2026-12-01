@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { useUser } from "@clerk/clerk-react";
 import { apiFetch } from "@/react-app/utils/api";
@@ -15,6 +15,21 @@ export default function SubscribePage() {
   const [selected, setSelected] = useState<"monthly" | "yearly">("yearly");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [offer, setOffer] = useState<{ trial_days: number; promo_ends_at: string } | null>(null);
+
+  useEffect(() => {
+    apiFetch("/api/billing/offer")
+      .then((r) => (r.ok ? r.json() : null))
+      .then(setOffer)
+      .catch(() => {});
+  }, [user?.id]);
+
+  const trialDays = offer?.trial_days ?? 0;
+  const fmtDate = (d: Date) => d.toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" });
+  const firstChargeDate = fmtDate(new Date(Date.now() + trialDays * 86_400_000));
+  // Promo ends at midnight Pacific on Jan 1; show the last day people can sign up.
+  const promoLastDay = offer ? fmtDate(new Date(new Date(offer.promo_ends_at).getTime() - 86_400_000)) : "";
+  const selectedPrice = selected === "yearly" ? "$24.99/year" : "$4.99/month";
 
   const handleSubscribe = async () => {
     if (!user) {
@@ -115,6 +130,15 @@ export default function SubscribePage() {
             Become the Culture — unlimited access to independent film
           </p>
         </div>
+
+        {trialDays > 0 && (
+          <div className="mb-6 rounded-xl px-4 py-3" style={{ backgroundColor: 'rgba(232,0,29,0.12)', border: '1px solid rgba(232,0,29,0.4)' }}>
+            <p className="font-black text-base">Your first month is free</p>
+            <p className="text-xs mt-0.5" style={{ color: 'rgba(255,255,255,0.6)' }}>
+              Sign up by {promoLastDay} to get {trialDays} days of full access free.
+            </p>
+          </div>
+        )}
 
         {/* Benefits */}
         <div className="space-y-3 mb-7">
@@ -242,13 +266,21 @@ export default function SubscribePage() {
               ) : (
                 <>
                   <Crown className="w-5 h-5" />
-                  {`Join with ${selected === "yearly" ? "Annual" : "Monthly"} Membership`}
+                  {trialDays > 0
+                    ? "Start My Free Month"
+                    : `Join with ${selected === "yearly" ? "Annual" : "Monthly"} Membership`}
                 </>
               )}
             </span>
           </button>
         </div>
 
+        {trialDays > 0 && (
+          <p className="text-center text-sm mb-2" style={{ color: 'rgba(255,255,255,0.7)' }}>
+            Free for {trialDays} days, then {selectedPrice} starting {firstChargeDate} until you cancel.
+            Cancel before then in Account settings and you won't be charged.
+          </p>
+        )}
         <p className="text-center text-xs" style={{ color: 'rgba(255,255,255,0.3)' }}>
           Secure payment via Stripe · Cancel anytime via account settings
         </p>
