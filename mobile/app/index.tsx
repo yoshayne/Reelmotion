@@ -128,7 +128,7 @@ export default function App() {
     }
   };
 
-  const handleNativeSSO = async (provider: "google" | "apple" = "google") => {
+  const handleNativeSSO = async () => {
     if (ssoRunning.current) {
       addLog("SSO already running — ignoring duplicate call");
       return;
@@ -145,7 +145,7 @@ export default function App() {
       // the SFSafariViewController automatically when /native-signin-complete
       // fires window.location = "reelmotion://signin-done"
       const result = await WebBrowser.openAuthSessionAsync(
-        `https://reelmotionapp.com/native-signin?provider=${provider}`,
+        "https://reelmotionapp.com/native-signin",
         "reelmotion://"
       );
       addLog(`Browser closed: type=${result.type}`);
@@ -189,9 +189,7 @@ export default function App() {
       addLog(`WebView→Native: ${JSON.stringify(data)}`);
       if (data.type === "GOOGLE_SIGN_IN") {
         addLog("Website requested native Google sign-in");
-        handleNativeSSO("google");
-      } else if (data.type === "SSO_SIGN_IN" && (data.provider === "apple" || data.provider === "google")) {
-        handleNativeSSO(data.provider);
+        handleNativeSSO();
       } else if (data.type === "OPEN_URL" && typeof data.url === "string") {
         if (isAllowedExternalUrl(data.url)) {
           Linking.openURL(data.url);

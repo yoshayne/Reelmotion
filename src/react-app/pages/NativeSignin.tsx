@@ -3,14 +3,12 @@ import { useEffect } from "react";
 import { useNavigate } from "react-router";
 
 // Opened by the iOS native app in SFSafariViewController (a real browser).
-// Immediately kicks off OAuth (?provider=apple|google, default google). After
-// sign-in, Clerk redirects to /native-signin-complete which fires the reelmotion:// deep link.
+// Immediately kicks off Google OAuth. After sign-in, Clerk redirects to
+// /native-signin-complete which fires the reelmotion:// deep link.
 export default function NativeSignin() {
   const { signIn, isLoaded } = useSignIn();
   const { isSignedIn } = useUser();
   const navigate = useNavigate();
-  const provider = new URLSearchParams(window.location.search).get("provider");
-  const strategy = provider === "apple" ? "oauth_apple" : "oauth_google";
 
   useEffect(() => {
     if (!isLoaded) return;
@@ -20,11 +18,11 @@ export default function NativeSignin() {
       return;
     }
     signIn?.authenticateWithRedirect({
-      strategy,
+      strategy: "oauth_google",
       redirectUrl: "/sso-callback",
       redirectUrlComplete: "/native-signin-complete",
     });
-  }, [isLoaded, isSignedIn, signIn, navigate, strategy]);
+  }, [isLoaded, isSignedIn, signIn, navigate]);
 
   return (
     <div className="min-h-screen bg-black flex items-center justify-center">
