@@ -13,7 +13,19 @@ interface Campaign {
   pending: number;
   already_sent: number;
   preview_html: string;
+  recipients: { email: string; name: string | null }[];
+  breakdown: Record<string, number> | null;
 }
+
+const BREAKDOWN_LABELS: Record<string, string> = {
+  total_accounts: "Accounts in total",
+  current_members: "Current members (paid or on trial)",
+  former_members: "Former members (not eligible for another free month)",
+  staff: "Admins and creators",
+  sample_accounts: "Sample viewer accounts",
+  no_email: "No email on file",
+  unsubscribed: "Unsubscribed",
+};
 
 interface SendResult {
   sent: number;
@@ -24,6 +36,7 @@ interface SendResult {
 
 function CampaignCard({ campaign, onSent }: { campaign: Campaign; onSent: () => void }) {
   const [showPreview, setShowPreview] = useState(false);
+  const [showRecipients, setShowRecipients] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState<"test" | "send" | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -89,6 +102,12 @@ function CampaignCard({ campaign, onSent }: { campaign: Campaign; onSent: () => 
           {showPreview ? "Hide preview" : "Preview"}
         </button>
         <button
+          onClick={() => setShowRecipients((v) => !v)}
+          className="px-4 py-2 rounded-lg border border-gray-700 text-sm hover:border-gray-500"
+        >
+          {showRecipients ? "Hide who's included" : "Who's included"}
+        </button>
+        <button
           onClick={sendTest}
           disabled={busy !== null}
           className="px-4 py-2 rounded-lg border border-gray-700 text-sm hover:border-gray-500 disabled:opacity-50"
@@ -138,6 +157,43 @@ function CampaignCard({ campaign, onSent }: { campaign: Campaign; onSent: () => 
               {result.errors.slice(0, 20).map((e) => <li key={e}>{e}</li>)}
             </ul>
           )}
+        </div>
+      )}
+
+      {showRecipients && (
+        <div className="rounded-xl bg-gray-900 p-3 text-sm flex flex-col gap-3">
+          {campaign.breakdown && (
+            <div>
+              <p className="text-xs uppercase tracking-wider text-gray-500 mb-1">Not included</p>
+              <ul className="space-y-0.5">
+                {Object.entries(BREAKDOWN_LABELS)
+                  .filter(([key]) => key in campaign.breakdown!)
+                  .map(([key, label]) => (
+                    <li key={key} className="flex justify-between gap-4">
+                      <span className="text-gray-400">{label}</span>
+                      <span>{campaign.breakdown![key]}</span>
+                    </li>
+                  ))}
+              </ul>
+            </div>
+          )}
+          <div>
+            <p className="text-xs uppercase tracking-wider text-gray-500 mb-1">
+              Will receive it ({campaign.pending})
+            </p>
+            {campaign.recipients.length === 0 ? (
+              <p className="text-gray-500">Nobody right now.</p>
+            ) : (
+              <ul className="max-h-64 overflow-y-auto space-y-0.5">
+                {campaign.recipients.map((r) => (
+                  <li key={r.email} className="flex justify-between gap-4 min-w-0">
+                    <span className="truncate">{r.email}</span>
+                    <span className="text-gray-500 truncate">{r.name ?? ""}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
         </div>
       )}
 

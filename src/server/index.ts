@@ -57,7 +57,7 @@ function proxyImages<T extends Record<string, unknown>>(row: T, fields: string[]
 import * as email from "./email.js";
 import Stripe from "stripe";
 import { stripe, createCheckoutSession, createPortalSession, TRIAL_DAYS, TRIAL_PROMO_ENDS_AT, isTrialPromoActive } from "./stripe.js";
-import { subscriptionGrantsAccess, userHasAccess, getOptionalUser } from "./access.js";
+import { subscriptionGrantsAccess, userHasAccess, getOptionalUser, HAD_SERVICE_SQL } from "./access.js";
 import { listCampaigns, sendTestCampaign, sendCampaign, verifyUnsubscribeToken } from "./campaigns.js";
 import { uploadFile, getPublicUrl, getSignedDownloadUrl, listFiles, logStorageError, STORAGE_VERSION } from "./storage.js";
 import { getCached, invalidateCache, redis } from "./redis.js";
@@ -1066,7 +1066,7 @@ app.get("/api/billing/subscription", clerkAuth, async (c) => {
 async function isTrialEligible(userId: number): Promise<boolean> {
   if (!isTrialPromoActive()) return false;
   const prior = await query(
-    "SELECT 1 FROM subscriptions WHERE user_id = $1 AND stripe_subscription_id IS NOT NULL LIMIT 1",
+    `SELECT 1 FROM subscriptions WHERE user_id = $1 AND ${HAD_SERVICE_SQL} LIMIT 1`,
     [userId]
   );
   return prior.rows.length === 0;

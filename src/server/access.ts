@@ -15,6 +15,11 @@ export function subscriptionGrantsAccess(
   return false;
 }
 
+// Statuses meaning the person actually received paid or trial access at some point.
+// Failed first payments ('incomplete', 'incomplete_expired') and the 'inactive' default don't count.
+export const HAD_SERVICE_STATUSES = ["active", "trialing", "past_due", "canceled", "unpaid", "paused"];
+export const HAD_SERVICE_SQL = `status IN (${HAD_SERVICE_STATUSES.map((s) => `'${s}'`).join(", ")})`;
+
 export async function userHasAccess(user: Pick<AuthUser, "id" | "role"> | null): Promise<boolean> {
   if (!user) return false;
   if (user.role === "admin" || user.role === "creator") return true;

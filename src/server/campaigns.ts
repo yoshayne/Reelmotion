@@ -3,6 +3,7 @@ import type Stripe from "stripe";
 import { query } from "./db.js";
 import { stripe, TRIAL_DAYS, TRIAL_PROMO_ENDS_AT, isTrialPromoActive } from "./stripe.js";
 import { layout, send } from "./email.js";
+import { HAD_SERVICE_SQL } from "./access.js";
 
 const APP_URL = process.env.APP_URL ?? "https://reelmotionapp.com";
 const BONUS_DAYS = 30;
@@ -21,6 +22,7 @@ interface Campaign {
   subject: string;
   marketing: boolean;
   recipientsSql: string;
+  breakdownSql?: string;
   available: () => boolean;
   html: (r: Recipient, ctx: { nextChargeDate?: string; unsubscribeUrl?: string }) => string;
   // Runs before the email is sent; return false to skip this recipient.
@@ -140,8 +142,25 @@ const CAMPAIGNS: Campaign[] = [
         AND u.clerk_user_id NOT LIKE 'seed_viewer_%'
         AND COALESCE(u.email_opt_out, false) = false
         AND NOT EXISTS (
-          SELECT 1 FROM subscriptions s WHERE s.user_id = u.id AND s.stripe_subscription_id IS NOT NULL
+          SELECT 1 FROM subscriptions s WHERE s.user_id = u.id AND s.${HAD_SERVICE_SQL}
         )`,
+    // Explains who isn't in the list, so the count can be sanity-checked.
+    breakdownSql: `
+      SELECT
+        COUNT(*)::int AS total_accounts,
+        COUNT(*) FILTER (WHERE u.role IN ('admin', 'creator'))::int AS staff,
+        COUNT(*) FILTER (WHERE u.clerk_user_id LIKE 'seed_viewer_%')::int AS sample_accounts,
+        COUNT(*) FILTER (WHERE u.email IS NULL OR u.email = '')::int AS no_email,
+        COUNT(*) FILTER (WHERE COALESCE(u.email_opt_out, false))::int AS unsubscribed,
+        COUNT(*) FILTER (WHERE EXISTS (
+          SELECT 1 FROM subscriptions s WHERE s.user_id = u.id AND s.status IN ('active', 'trialing', 'past_due')
+        ))::int AS current_members,
+        COUNT(*) FILTER (WHERE EXISTS (
+          SELECT 1 FROM subscriptions s WHERE s.user_id = u.id AND s.${HAD_SERVICE_SQL}
+        ) AND NOT EXISTS (
+          SELECT 1 FROM subscriptions s WHERE s.user_id = u.id AND s.status IN ('active', 'trialing', 'past_due')
+        ))::int AS former_members
+      FROM users u`,
     html: (r, ctx) => {
       const lastDay = fmtDate(new Date(TRIAL_PROMO_ENDS_AT.getTime() - 86_400_000));
       return layout(`
@@ -174,7 +193,10 @@ export async function listCampaigns() {
     CAMPAIGNS.map(async (c) => {
       const { eligible, pending } = await pendingRecipients(c);
       const sample: Recipient = { id: 0, email: "", display_name: "Jordan" };
+      const breakdown = c.breakdownSql ? (await query(c.breakdownSql)).rows[0] ?? null : null;
       return {
+        breakdown,
+        recipients: pending.slice(0, 500).map((r) => ({ email: r.email, name: r.display_name })),
         id: c.id,
         name: c.name,
         description: c.description,
