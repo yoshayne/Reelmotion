@@ -118,6 +118,17 @@ export async function runMigrations() {
   // Kept early so a later migration failure can't block billing. The webhook writes stripe_price_id.
   await query(`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS stripe_price_id TEXT`);
 
+  // Email Station: per-user marketing opt-out and a record of who received each campaign.
+  await query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS email_opt_out BOOLEAN NOT NULL DEFAULT false`);
+  await query(`
+    CREATE TABLE IF NOT EXISTS email_campaign_sends (
+      campaign TEXT NOT NULL,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (campaign, user_id)
+    )
+  `);
+
   // Processed Stripe webhook event IDs, so retried deliveries aren't applied twice.
   await query(`
     CREATE TABLE IF NOT EXISTS stripe_events (

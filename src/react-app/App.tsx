@@ -21,6 +21,7 @@ import AdminCarousel from "@/react-app/pages/admin/AdminCarousel";
 import AdminCarouselForm from "@/react-app/pages/admin/AdminCarouselForm";
 import AdminBrandAssets from "@/react-app/pages/admin/AdminBrandAssets";
 import AdminSubscribers from "@/react-app/pages/admin/AdminSubscribers";
+import AdminEmailStation from "@/react-app/pages/admin/AdminEmailStation";
 import AdminAbandonedSignups from "@/react-app/pages/admin/AdminAbandonedSignups";
 import AdminContestSubmissions from "@/react-app/pages/admin/AdminContestSubmissions";
 import AdminPromoPopups from "@/react-app/pages/admin/AdminPromoPopups";
@@ -93,6 +94,7 @@ export default function App() {
           <Route path="/admin/carousel/:id" element={<AdminCarouselForm />} />
           <Route path="/admin/brand-assets" element={<AdminBrandAssets />} />
           <Route path="/admin/subscribers" element={<AdminSubscribers />} />
+          <Route path="/admin/emails" element={<AdminEmailStation />} />
           <Route path="/admin/abandoned" element={<AdminAbandonedSignups />} />
           <Route path="/admin/contest-submissions" element={<AdminContestSubmissions />} />
           <Route path="/admin/promo-popups" element={<AdminPromoPopups />} />

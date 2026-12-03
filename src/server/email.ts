@@ -14,10 +14,11 @@ function client(): BrevoClient {
   return _client;
 }
 
-async function send(to: string, subject: string, html: string): Promise<void> {
+// Returns whether the email was handed to Brevo successfully.
+export async function send(to: string, subject: string, html: string): Promise<boolean> {
   if (!process.env.BREVO_API_KEY) {
     console.log(`[email] BREVO_API_KEY not set — skipping email to ${to}: ${subject}`);
-    return;
+    return false;
   }
   try {
     await client().transactionalEmails.sendTransacEmail({
@@ -27,14 +28,16 @@ async function send(to: string, subject: string, html: string): Promise<void> {
       htmlContent: html,
     });
     console.log(`[email] Sent "${subject}" to ${to}`);
+    return true;
   } catch (err) {
     console.error(`[email] Failed to send "${subject}" to ${to}:`, err);
+    return false;
   }
 }
 
 // ─── Shared layout ────────────────────────────────────────────────────────────
 
-function layout(body: string): string {
+export function layout(body: string): string {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>

@@ -4,7 +4,7 @@ import { useAdminRole } from "@/react-app/hooks/useAdminRole";
 import { apiFetch } from "@/react-app/utils/api";
 import {
   Film, Layers, Image, Users, Star, AlignLeft, Megaphone, BarChart2, MessageSquare,
-  TrendingUp, DollarSign, Clock, Play, UserPlus, Activity, PieChart, Target, Banknote,
+  TrendingUp, DollarSign, Clock, Play, UserPlus, Activity, PieChart, Target, Banknote, Mail,
 } from "lucide-react";
 import {
   AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip,
@@ -111,6 +111,7 @@ export default function AdminDashboard() {
     { to: "/admin/carousel", icon: Image, label: "Carousel", count: null },
     { to: "/admin/brand-assets", icon: Star, label: "Brand Assets", count: null },
     { to: "/admin/subscribers", icon: Users, label: "Subscribers", count: kpis?.activeSubscribers },
+    { to: "/admin/emails", icon: Mail, label: "Email Station", count: null },
     { to: "/admin/abandoned", icon: BarChart2, label: "Abandoned Signups", count: null },
     { to: "/admin/contest-submissions", icon: AlignLeft, label: "Contest Submissions", count: null },
     { to: "/admin/promo-popups", icon: Megaphone, label: "Promo Popups", count: null },

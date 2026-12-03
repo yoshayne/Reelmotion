@@ -11,7 +11,7 @@ process.on("unhandledRejection", (reason, promise) => {
 
 import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
-import { Hono, type Context } from "hono";
+import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { Webhook } from "svix";
 import { query, pool } from "./db.js";
 import { containsBlockedContent } from "./commentFilter.js";
@@ -58,6 +58,7 @@ import * as email from "./email.js";
 import Stripe from "stripe";
 import { stripe, createCheckoutSession, createPortalSession, TRIAL_DAYS, TRIAL_PROMO_ENDS_AT, isTrialPromoActive } from "./stripe.js";
 import { subscriptionGrantsAccess, userHasAccess, getOptionalUser } from "./access.js";
+import { listCampaigns, sendTestCampaign, sendCampaign, verifyUnsubscribeToken } from "./campaigns.js";
 import { uploadFile, getPublicUrl, getSignedDownloadUrl, listFiles, logStorageError, STORAGE_VERSION } from "./storage.js";
 import { getCached, invalidateCache, redis } from "./redis.js";
 import { runMigrations } from "./migrate.js";
@@ -1397,6 +1398,78 @@ app.get("/api/admin/subscribers", clerkAuth, adminAuth, async (c) => {
      ORDER BY u.created_at DESC`
   );
   return c.json(result.rows);
+});
+
+// Billing and bulk email are admin-only; adminAuth also admits creators.
+const requireAdmin: MiddlewareHandler = async (c, next) => {
+  if (c.get("user")?.role !== "admin") return c.json({ error: "Admins only" }, 403);
+  await next();
+};
+
+// Connects a paying Stripe customer to an app account when their emails differ.
+app.post("/api/admin/subscribers/link", clerkAuth, requireAdmin, async (c) => {
+  const body = await c.req.json<{ app_email?: string; stripe_email?: string }>().catch(() => ({} as { app_email?: string; stripe_email?: string }));
+  const appEmail = body.app_email?.trim();
+  const stripeEmail = body.stripe_email?.trim();
+  if (!appEmail || !stripeEmail) return c.json({ error: "Enter both the app account email and the Stripe email." }, 400);
+
+  const userRow = await query<{ id: number }>(
+    "SELECT id FROM users WHERE LOWER(email) = LOWER($1) ORDER BY id LIMIT 1",
+    [appEmail]
+  );
+  const userId = userRow.rows[0]?.id;
+  if (!userId) return c.json({ error: `No app account found for ${appEmail}.` }, 404);
+
+  try {
+    const customers = await stripe.customers.list({ email: stripeEmail, limit: 10 });
+    let linked = 0;
+    for (const customer of customers.data) {
+      const subs = await stripe.subscriptions.list({ customer: customer.id, status: "all", limit: 20 });
+      for (const sub of subs.data) {
+        if (!["active", "trialing", "past_due"].includes(sub.status)) continue;
+        const updated = await stripe.subscriptions.update(sub.id, {
+          metadata: { ...sub.metadata, user_id: String(userId) },
+        });
+        await saveSubscriptionFromStripe(userId, updated);
+        linked++;
+      }
+    }
+    if (linked === 0) return c.json({ error: `No active Stripe subscription found for ${stripeEmail}.` }, 404);
+    return c.json({ linked });
+  } catch (err) {
+    console.error("[admin] link Stripe customer failed:", err);
+    return c.json({ error: "Couldn't reach Stripe. Try again." }, 502);
+  }
+});
+
+// ─── Email Station ───────────────────────────────────────────────────────────
+
+app.get("/api/admin/email-campaigns", clerkAuth, requireAdmin, async (c) => {
+  return c.json(await listCampaigns());
+});
+
+app.post("/api/admin/email-campaigns/:id/test", clerkAuth, requireAdmin, async (c) => {
+  const user = c.get("user");
+  const ok = await sendTestCampaign(c.req.param("id"), user.email, user.id);
+  return ok ? c.json({ sent_to: user.email }) : c.json({ error: "Test email failed to send." }, 502);
+});
+
+app.post("/api/admin/email-campaigns/:id/send", clerkAuth, requireAdmin, async (c) => {
+  try {
+    return c.json(await sendCampaign(c.req.param("id")));
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : "Send failed" }, 400);
+  }
+});
+
+app.get("/api/email/unsubscribe", async (c) => {
+  const userId = Number(c.req.query("u"));
+  const token = c.req.query("t") ?? "";
+  const page = (msg: string) =>
+    c.html(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="margin:0;background:#000;color:#fff;font-family:-apple-system,Arial,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;text-align:center;padding:24px"><div><h1 style="font-size:20px">${msg}</h1><a href="/" style="color:#E8001D">Back to ReelMotion</a></div></body>`);
+  if (!userId || !verifyUnsubscribeToken(userId, token)) return page("This unsubscribe link isn't valid.");
+  await query("UPDATE users SET email_opt_out = true WHERE id = $1", [userId]);
+  return page("You've been unsubscribed from ReelMotion updates.");
 });
 
 app.put("/api/admin/subscribers/:id/subscription", clerkAuth, adminAuth, async (c) => {
