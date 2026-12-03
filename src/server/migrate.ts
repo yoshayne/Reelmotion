@@ -115,6 +115,18 @@ export async function runMigrations() {
     )
   `);
 
+  // Kept early so a later migration failure can't block billing. The webhook writes stripe_price_id.
+  await query(`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS stripe_price_id TEXT`);
+
+  // Processed Stripe webhook event IDs, so retried deliveries aren't applied twice.
+  await query(`
+    CREATE TABLE IF NOT EXISTS stripe_events (
+      id TEXT PRIMARY KEY,
+      type TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+
   await query(`
     CREATE TABLE IF NOT EXISTS watchlist (
       id SERIAL PRIMARY KEY,
@@ -528,15 +540,6 @@ export async function runMigrations() {
         idx := idx + 1;
       END LOOP;
     END $$;
-  `);
-
-  // Processed Stripe webhook event IDs, so retried deliveries aren't applied twice.
-  await query(`
-    CREATE TABLE IF NOT EXISTS stripe_events (
-      id TEXT PRIMARY KEY,
-      type TEXT,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    )
   `);
 
   console.log("DB migrations complete.");

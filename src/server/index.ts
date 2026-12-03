@@ -252,6 +252,75 @@ app.post("/api/webhooks/clerk", async (c) => {
 });
 
 // ─── Stripe Webhook ─────────────────────────────────────────────────────────
+
+// Since Stripe API 2025-03-31.basil the billing period lives on the subscription item, not the subscription.
+function subscriptionPeriod(sub: Stripe.Subscription): { start: string; end: string } {
+  const item = sub.items.data[0] as (Stripe.SubscriptionItem & { current_period_start?: number; current_period_end?: number }) | undefined;
+  const legacy = sub as unknown as { current_period_start?: number; current_period_end?: number };
+  const startSec = item?.current_period_start ?? legacy.current_period_start ?? sub.start_date;
+  const endSec = item?.current_period_end ?? legacy.current_period_end ?? sub.trial_end ?? startSec;
+  const toDate = (s: number) => new Date(s * 1000).toISOString().split("T")[0];
+  return { start: toDate(startSec), end: toDate(endSec) };
+}
+
+function subscriptionPlan(sub: Stripe.Subscription): "monthly" | "yearly" {
+  return sub.items.data[0]?.price.id === process.env.STRIPE_MONTHLY_PRICE_ID ? "monthly" : "yearly";
+}
+
+// Writes the user's subscription row from a Stripe subscription (update-then-insert;
+// subscriptions.user_id has no unique constraint, so ON CONFLICT (user_id) can't be used).
+async function saveSubscriptionFromStripe(userId: number | string, sub: Stripe.Subscription) {
+  const period = subscriptionPeriod(sub);
+  const customerId = typeof sub.customer === "string" ? sub.customer : sub.customer.id;
+  const params = [
+    userId,
+    subscriptionPlan(sub),
+    sub.status,
+    customerId,
+    sub.id,
+    sub.items.data[0]?.price.id ?? null,
+    period.start,
+    period.end,
+  ];
+  const updated = await query(
+    `UPDATE subscriptions SET
+       plan = $2, status = $3, stripe_customer_id = $4,
+       stripe_subscription_id = $5, stripe_price_id = $6,
+       period_start_date = $7, period_end_date = $8, updated_at = NOW()
+     WHERE id = COALESCE(
+       (SELECT id FROM subscriptions WHERE stripe_subscription_id = $5 LIMIT 1),
+       (SELECT id FROM subscriptions WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 1)
+     )
+     RETURNING id`,
+    params
+  );
+  if (updated.rows.length === 0) {
+    await query(
+      `INSERT INTO subscriptions (user_id, plan, status, stripe_customer_id, stripe_subscription_id, stripe_price_id, period_start_date, period_end_date)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      params
+    );
+  }
+  await invalidateCache(`subscription:${userId}`);
+  return period;
+}
+
+// Backfills subscribers whose checkout webhook failed. Idempotent; runs at startup.
+async function syncStripeSubscriptions() {
+  let synced = 0;
+  for (const status of ["active", "trialing", "past_due"] as const) {
+    for await (const sub of stripe.subscriptions.list({ status, limit: 100 })) {
+      const userId = Number(sub.metadata?.user_id);
+      if (!userId) continue;
+      const exists = await query("SELECT 1 FROM users WHERE id = $1", [userId]);
+      if (!exists.rows.length) continue;
+      await saveSubscriptionFromStripe(userId, sub);
+      synced++;
+    }
+  }
+  console.log(`[stripe-sync] synced ${synced} subscription(s) from Stripe`);
+}
+
 app.post("/api/billing/stripe-webhook", async (c) => {
   const sig = c.req.header("stripe-signature");
   const body = await c.req.text();
@@ -264,12 +333,17 @@ app.post("/api/billing/stripe-webhook", async (c) => {
     return c.json({ error: "Invalid signature" }, 400);
   }
 
-  // Stripe retries deliveries; skip events we've already processed.
-  const firstDelivery = await query(
-    "INSERT INTO stripe_events (id, type) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING RETURNING id",
-    [event.id, event.type]
-  );
-  if (firstDelivery.rows.length === 0) return c.json({ received: true, duplicate: true });
+  // Stripe retries deliveries; skip events we've already processed. If the dedupe table is
+  // unavailable, process anyway rather than block billing.
+  try {
+    const firstDelivery = await query(
+      "INSERT INTO stripe_events (id, type) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING RETURNING id",
+      [event.id, event.type]
+    );
+    if (firstDelivery.rows.length === 0) return c.json({ received: true, duplicate: true });
+  } catch (err) {
+    console.error("stripe_events dedupe unavailable:", err);
+  }
 
   try {
     switch (event.type) {
@@ -345,49 +419,16 @@ app.post("/api/billing/stripe-webhook", async (c) => {
         const userId = session.metadata?.user_id;
         if (!userId) break;
 
-        const subscription = await stripe.subscriptions.retrieve(session.subscription as string);
-        const sub = subscription as unknown as Stripe.Subscription & { current_period_start: number; current_period_end: number };
-        const priceId = sub.items.data[0]?.price.id;
-        const plan =
-          priceId === process.env.STRIPE_MONTHLY_PRICE_ID ? "monthly" : "yearly";
-        const periodStart = new Date(sub.current_period_start * 1000);
-        const periodEnd = new Date(sub.current_period_end * 1000);
-
-        // Update-then-insert: subscriptions.user_id has no unique constraint, so ON CONFLICT (user_id) can't be used.
-        const subParams = [
-          userId,
-          plan,
-          sub.status,
-          session.customer,
-          session.subscription,
-          priceId,
-          periodStart.toISOString().split("T")[0],
-          periodEnd.toISOString().split("T")[0],
-        ];
-        const updated = await query(
-          `UPDATE subscriptions SET
-             plan = $2, status = $3, stripe_customer_id = $4,
-             stripe_subscription_id = $5, stripe_price_id = $6,
-             period_start_date = $7, period_end_date = $8, updated_at = NOW()
-           WHERE id = (SELECT id FROM subscriptions WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 1)
-           RETURNING id`,
-          subParams
-        );
-        if (updated.rows.length === 0) {
-          await query(
-            `INSERT INTO subscriptions (user_id, plan, status, stripe_customer_id, stripe_subscription_id, stripe_price_id, period_start_date, period_end_date)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-            subParams
-          );
-        }
+        const sub = await stripe.subscriptions.retrieve(session.subscription as string);
+        const plan = subscriptionPlan(sub);
+        const period = await saveSubscriptionFromStripe(userId, sub);
+        const periodEnd = new Date(period.end + "T12:00:00Z");
 
         await query(
           `UPDATE subscription_attempts SET status = 'completed', completed_at = NOW()
            WHERE stripe_session_id = $1`,
           [session.id]
         );
-
-        await invalidateCache(`subscription:${userId}`);
 
         // Send subscription confirmation + admin alert
         const userRow = await query<{ email: string; display_name: string | null }>(
@@ -406,35 +447,14 @@ app.post("/api/billing/stripe-webhook", async (c) => {
       }
 
       case "customer.subscription.updated": {
-        const sub = event.data.object as unknown as Stripe.Subscription & {
-          current_period_start: number;
-          current_period_end: number;
-        };
-        const priceId = sub.items.data[0]?.price.id;
-        const plan =
-          priceId === process.env.STRIPE_MONTHLY_PRICE_ID ? "monthly" : "yearly";
-        // Store Stripe's real status; access is decided by subscriptionGrantsAccess().
-        const status = sub.status;
-        const periodStart = new Date(sub.current_period_start * 1000);
-        const periodEnd = new Date(sub.current_period_end * 1000);
-
-        const result = await query(
-          `UPDATE subscriptions SET plan = $1, status = $2, stripe_price_id = $3,
-           period_start_date = $4, period_end_date = $5, updated_at = NOW()
-           WHERE stripe_subscription_id = $6 RETURNING user_id`,
-          [
-            plan,
-            status,
-            priceId,
-            periodStart.toISOString().split("T")[0],
-            periodEnd.toISOString().split("T")[0],
-            sub.id,
-          ]
+        // Stores Stripe's real status; access is decided by subscriptionGrantsAccess().
+        const sub = event.data.object as Stripe.Subscription;
+        const existing = await query<{ user_id: number }>(
+          "SELECT user_id FROM subscriptions WHERE stripe_subscription_id = $1 LIMIT 1",
+          [sub.id]
         );
-
-        if (result.rows[0]) {
-          await invalidateCache(`subscription:${result.rows[0].user_id}`);
-        }
+        const userId = existing.rows[0]?.user_id ?? Number(sub.metadata?.user_id);
+        if (userId) await saveSubscriptionFromStripe(userId, sub);
         break;
       }
 
@@ -3047,6 +3067,8 @@ async function startServer() {
   } catch (err) {
     console.error("Migration error (non-fatal, continuing):", err);
   }
+
+  syncStripeSubscriptions().catch((err) => console.error("[stripe-sync] failed (non-fatal):", err));
 
   try {
     const ADMIN_EMAILS = ["romediastudios@gmail.com"];
