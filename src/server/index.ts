@@ -264,6 +264,32 @@ function subscriptionPeriod(sub: Stripe.Subscription): { start: string; end: str
   return { start: toDate(startSec), end: toDate(endSec) };
 }
 
+function subscriptionPeriodEndSec(sub: Stripe.Subscription): number | null {
+  const item = sub.items.data[0] as (Stripe.SubscriptionItem & { current_period_end?: number }) | undefined;
+  return sub.trial_end ?? item?.current_period_end ?? null;
+}
+
+function fmtLongDate(sec: number): string {
+  return new Date(sec * 1000).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" });
+}
+
+// Prefers the app account's email; falls back to the Stripe customer record.
+async function emailForStripeCustomer(customer: string | Stripe.Customer | Stripe.DeletedCustomer): Promise<string> {
+  const customerId = typeof customer === "string" ? customer : customer.id;
+  const row = await query<{ email: string }>(
+    `SELECT u.email FROM subscriptions s JOIN users u ON u.id = s.user_id
+     WHERE s.stripe_customer_id = $1 ORDER BY s.updated_at DESC LIMIT 1`,
+    [customerId]
+  );
+  if (row.rows[0]?.email) return row.rows[0].email;
+  try {
+    const c = await stripe.customers.retrieve(customerId);
+    return ("email" in c && c.email) || customerId;
+  } catch {
+    return customerId;
+  }
+}
+
 function subscriptionPlan(sub: Stripe.Subscription): "monthly" | "yearly" {
   return sub.items.data[0]?.price.id === process.env.STRIPE_MONTHLY_PRICE_ID ? "monthly" : "yearly";
 }
@@ -471,8 +497,48 @@ app.post("/api/billing/stripe-webhook", async (c) => {
           const amount = plan === "yearly" ? "$24.99/year" : "$4.99/month";
           const renewDate = periodEnd.toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" });
           email.sendSubscriptionConfirmationEmail(userEmail, firstName, plan, amount, renewDate).catch(() => {});
-          email.notifyAdminNewSubscription(userEmail, plan, amount).catch(() => {});
+          if (sub.status === "trialing") {
+            email.notifyAdmin(`Free trial started: ${userEmail}`, "FREE TRIAL", "New free trial started", [
+              ["Email", userEmail],
+              ["Name", display_name],
+              ["Plan after trial", `${plan === "yearly" ? "Annual" : "Monthly"} — ${amount}`],
+              ["First charge", renewDate],
+            ]).catch(() => {});
+          } else {
+            email.notifyAdminNewSubscription(userEmail, plan, amount).catch(() => {});
+          }
         }
+        break;
+      }
+
+      case "customer.subscription.trial_will_end": {
+        const sub = event.data.object as Stripe.Subscription;
+        const userEmail = await emailForStripeCustomer(sub.customer);
+        email.notifyAdmin(`Trial ending soon: ${userEmail}`, "TRIAL ENDING", "Free trial ends in 3 days", [
+          ["Email", userEmail],
+          ["Plan", subscriptionPlan(sub) === "yearly" ? "Annual" : "Monthly"],
+          ["Trial ends", sub.trial_end ? fmtLongDate(sub.trial_end) : null],
+        ]).catch(() => {});
+        break;
+      }
+
+      case "charge.refunded": {
+        const charge = event.data.object as Stripe.Charge;
+        const userEmail = charge.billing_details?.email ?? (charge.customer ? await emailForStripeCustomer(charge.customer) : null);
+        email.notifyAdmin(`Refund issued: ${userEmail ?? "customer"}`, "REFUND", "Refund issued", [
+          ["Email", userEmail],
+          ["Refunded", `$${(charge.amount_refunded / 100).toFixed(2)} of $${(charge.amount / 100).toFixed(2)}`],
+        ], "warning").catch(() => {});
+        break;
+      }
+
+      case "charge.dispute.created": {
+        const dispute = event.data.object as Stripe.Dispute;
+        email.notifyAdmin("Payment disputed (chargeback)", "DISPUTE", "A customer disputed a payment", [
+          ["Amount", `$${(dispute.amount / 100).toFixed(2)}`],
+          ["Reason", dispute.reason],
+          ["Respond by", dispute.evidence_details?.due_by ? fmtLongDate(dispute.evidence_details.due_by) : null],
+        ], "warning").catch(() => {});
         break;
       }
 
@@ -485,6 +551,30 @@ app.post("/api/billing/stripe-webhook", async (c) => {
         );
         const userId = existing.rows[0]?.user_id ?? Number(sub.metadata?.user_id);
         if (userId) await saveSubscriptionFromStripe(userId, sub);
+
+        const prev = (event.data as { previous_attributes?: Partial<Stripe.Subscription> }).previous_attributes ?? {};
+        if ("cancel_at_period_end" in prev && prev.cancel_at_period_end !== sub.cancel_at_period_end) {
+          const userEmail = await emailForStripeCustomer(sub.customer);
+          const endsOn = fmtLongDate(Number(subscriptionPeriodEndSec(sub)));
+          if (sub.cancel_at_period_end) {
+            email.notifyAdmin(`Cancellation scheduled: ${userEmail}`, "CANCEL SCHEDULED", "Member turned off auto-renew", [
+              ["Email", userEmail],
+              ["Access ends", endsOn],
+            ]).catch(() => {});
+          } else {
+            email.notifyAdmin(`Cancellation undone: ${userEmail}`, "RENEWAL ON", "Member turned auto-renew back on", [
+              ["Email", userEmail],
+              ["Next charge", endsOn],
+            ]).catch(() => {});
+          }
+        }
+        if ("items" in prev) {
+          const userEmail = await emailForStripeCustomer(sub.customer);
+          email.notifyAdmin(`Plan changed: ${userEmail}`, "PLAN CHANGE", "Member changed plans", [
+            ["Email", userEmail],
+            ["New plan", subscriptionPlan(sub) === "yearly" ? "Annual" : "Monthly"],
+          ]).catch(() => {});
+        }
         break;
       }
 
@@ -571,6 +661,26 @@ app.post("/api/billing/stripe-webhook", async (c) => {
               ? new Date(subRow.rows[0].period_end_date).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })
               : "—";
             email.sendPaymentReceiptEmail(userEmail, firstName, plan, amount, nextDate).catch(() => {});
+
+            if ((invoice.amount_paid ?? 0) > 0) {
+              // The first paid invoice right after a trial means the trial converted.
+              const sub = await stripe.subscriptions.retrieve(subId);
+              const createdSec = (invoice as { created?: number }).created ?? Math.floor(Date.now() / 1000);
+              // Bonus free months from Email Station also use a Stripe trial; those are renewals, not conversions.
+              const converted = !!sub.trial_end && Math.abs(createdSec - sub.trial_end) < 2 * 86_400
+                && sub.metadata?.bonus_month_granted !== "true";
+              email.notifyAdmin(
+                converted ? `Trial converted to paid: ${userEmail}` : `Payment received: ${userEmail}`,
+                converted ? "TRIAL CONVERTED" : "RENEWAL",
+                converted ? "Free trial turned into a paid membership" : "Membership renewed",
+                [
+                  ["Email", userEmail],
+                  ["Plan", plan === "yearly" ? "Annual" : "Monthly"],
+                  ["Amount", amount],
+                  ["Next charge", nextDate],
+                ]
+              ).catch(() => {});
+            }
           }
         }
         break;
@@ -955,6 +1065,12 @@ app.delete("/api/users/delete-account", clerkAuth, async (c) => {
   } finally {
     client.release();
   }
+
+  email.notifyAdmin(`Account deleted: ${user.email}`, "ACCOUNT DELETED", "A member deleted their account", [
+    ["Email", user.email],
+    ["Name", user.display_name],
+    ["Had subscription", sub.rows[0]?.stripe_subscription_id ? "Yes (canceled in Stripe)" : "No"],
+  ], "warning").catch(() => {});
 
   try {
     await clerk.users.deleteUser(user.clerk_user_id);
@@ -1435,6 +1551,12 @@ app.post("/api/admin/subscribers/link", clerkAuth, requireAdmin, async (c) => {
       }
     }
     if (linked === 0) return c.json({ error: `No active Stripe subscription found for ${stripeEmail}.` }, 404);
+    email.notifyAdmin(`Stripe customer linked: ${appEmail}`, "ACCOUNT LINKED", "Stripe customer linked to an app account", [
+      ["App account", appEmail],
+      ["Stripe email", stripeEmail],
+      ["Subscriptions linked", linked],
+      ["Linked by", c.get("user").email],
+    ]).catch(() => {});
     return c.json({ linked });
   } catch (err) {
     console.error("[admin] link Stripe customer failed:", err);
@@ -1456,7 +1578,15 @@ app.post("/api/admin/email-campaigns/:id/test", clerkAuth, requireAdmin, async (
 
 app.post("/api/admin/email-campaigns/:id/send", clerkAuth, requireAdmin, async (c) => {
   try {
-    return c.json(await sendCampaign(c.req.param("id")));
+    const result = await sendCampaign(c.req.param("id"));
+    email.notifyAdmin(`Email Station send finished: ${c.req.param("id")}`, "EMAIL STATION", "Bulk email finished sending", [
+      ["Email", c.req.param("id")],
+      ["Sent", result.sent],
+      ["Skipped", result.skipped],
+      ["Failed", result.failed],
+      ["Sent by", c.get("user").email],
+    ]).catch(() => {});
+    return c.json(result);
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : "Send failed" }, 400);
   }
@@ -2978,6 +3108,10 @@ app.post("/api/classes/waitlist", async (c) => {
     `INSERT INTO acting_class_waitlist (email, name) VALUES ($1, $2)`,
     [body.email.toLowerCase().trim(), body.name ?? null]
   );
+  email.notifyAdmin(`Class waitlist: ${body.email.trim()}`, "CLASS WAITLIST", "Someone joined the acting class waitlist", [
+    ["Email", body.email.trim()],
+    ["Name", body.name],
+  ]).catch(() => {});
   return c.json({ success: true });
 });
 

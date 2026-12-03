@@ -235,8 +235,44 @@ export async function sendWinBackEmail(to: string, firstName: string): Promise<v
 
 // ─── Admin notification emails ────────────────────────────────────────────────
 
+// Comma-separated list in ADMIN_NOTIFY_EMAILS overrides the default admin inbox.
+function adminRecipients(): string[] {
+  const list = (process.env.ADMIN_NOTIFY_EMAILS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  return list.length ? list : [ADMIN_EMAIL];
+}
+
+const esc = (s: string) =>
+  s.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]!);
+
+async function sendToAdmins(subject: string, html: string): Promise<void> {
+  await Promise.all(adminRecipients().map((to) => send(to, subject, html)));
+}
+
+// Generic admin alert: one badge, a headline, and label/value rows.
+export async function notifyAdmin(
+  subject: string,
+  badge: string,
+  title: string,
+  rows: Array<[string, string | number | null | undefined]>,
+  tone: "default" | "warning" = "default"
+): Promise<void> {
+  const badgeStyle = tone === "warning"
+    ? ' style="background:rgba(239,68,68,0.15);color:#ef4444;border-color:rgba(239,68,68,0.3);"'
+    : "";
+  const html = layout(`
+    <div class="card">
+      <div class="badge"${badgeStyle}>${esc(badge)}</div>
+      <h1>${esc(title)}</h1>
+      ${rows.map(([label, value]) => `<div class="row"><span class="label">${esc(label)}</span><span>${esc(String(value ?? "—"))}</span></div>`).join("")}
+      <br/>
+      <a class="btn" href="${APP_URL}/admin">View in Admin</a>
+    </div>
+  `);
+  await Promise.all(adminRecipients().map((to) => send(to, subject, html)));
+}
+
 export async function notifyAdminNewUser(userEmail: string, displayName: string | null): Promise<void> {
-  await send(ADMIN_EMAIL, `New ReelMotion sign-up: ${userEmail}`, layout(`
+  await sendToAdmins(`New ReelMotion sign-up: ${userEmail}`, layout(`
     <div class="card">
       <div class="badge">NEW USER</div>
       <h1>New member signed up</h1>
@@ -253,7 +289,7 @@ export async function notifyAdminNewSubscription(
   plan: "monthly" | "yearly",
   amount: string
 ): Promise<void> {
-  await send(ADMIN_EMAIL, `New subscriber: ${userEmail} — ${plan} ${amount}`, layout(`
+  await sendToAdmins(`New subscriber: ${userEmail} — ${plan} ${amount}`, layout(`
     <div class="card">
       <div class="badge">NEW SUBSCRIBER</div>
       <h1>New subscription purchased</h1>
@@ -266,7 +302,7 @@ export async function notifyAdminNewSubscription(
 }
 
 export async function notifyAdminPaymentFailed(userEmail: string): Promise<void> {
-  await send(ADMIN_EMAIL, `Payment failed: ${userEmail}`, layout(`
+  await sendToAdmins(`Payment failed: ${userEmail}`, layout(`
     <div class="card">
       <div class="badge" style="background:rgba(239,68,68,0.15);color:#ef4444;border-color:rgba(239,68,68,0.3);">PAYMENT FAILED</div>
       <h1>Member payment failed</h1>
@@ -278,7 +314,7 @@ export async function notifyAdminPaymentFailed(userEmail: string): Promise<void>
 }
 
 export async function notifyAdminCancellation(userEmail: string): Promise<void> {
-  await send(ADMIN_EMAIL, `Cancellation: ${userEmail}`, layout(`
+  await sendToAdmins(`Cancellation: ${userEmail}`, layout(`
     <div class="card">
       <div class="badge">CANCELLATION</div>
       <h1>Membership canceled</h1>
@@ -330,7 +366,7 @@ export async function notifyAdminClassRegistration(
   classTime: string,
   pricePaid: string,
 ): Promise<void> {
-  await send(ADMIN_EMAIL, `New class registration: ${customerName || customerEmail} — ${packageName}`, layout(`
+  await sendToAdmins(`New class registration: ${customerName || customerEmail} — ${packageName}`, layout(`
     <div class="card">
       <div class="badge" style="background:rgba(6,182,212,0.12);color:#22d3ee;border-color:rgba(6,182,212,0.3);">NEW REGISTRATION</div>
       <h1>Someone just booked a class</h1>
@@ -350,7 +386,7 @@ export async function notifyAdminContestEntry(
   submitterEmail: string,
   submitterName: string
 ): Promise<void> {
-  await send(ADMIN_EMAIL, `New contest entry: ${submitterName}`, layout(`
+  await sendToAdmins(`New contest entry: ${submitterName}`, layout(`
     <div class="card">
       <div class="badge">CONTEST ENTRY</div>
       <h1>New submission received</h1>
