@@ -305,20 +305,42 @@ async function saveSubscriptionFromStripe(userId: number | string, sub: Stripe.S
   return period;
 }
 
-// Backfills subscribers whose checkout webhook failed. Idempotent; runs at startup.
+// Subscriptions from our checkout carry metadata.user_id; ones from Stripe Payment Links don't,
+// so fall back to matching the Stripe customer's email to an app account.
+async function findUserIdForSubscription(userIdMeta: string | undefined, email: string | null | undefined): Promise<number | null> {
+  const metaId = Number(userIdMeta);
+  if (metaId) {
+    const byId = await query<{ id: number }>("SELECT id FROM users WHERE id = $1", [metaId]);
+    if (byId.rows[0]) return byId.rows[0].id;
+  }
+  if (email) {
+    const byEmail = await query<{ id: number }>(
+      "SELECT id FROM users WHERE LOWER(email) = LOWER($1) ORDER BY id LIMIT 1",
+      [email.trim()]
+    );
+    if (byEmail.rows[0]) return byEmail.rows[0].id;
+  }
+  return null;
+}
+
+// Backfills subscribers whose checkout webhook failed or who paid via a Payment Link.
+// Idempotent; runs at startup and hourly.
 async function syncStripeSubscriptions() {
   let synced = 0;
+  let unmatched = 0;
   for (const status of ["active", "trialing", "past_due"] as const) {
-    for await (const sub of stripe.subscriptions.list({ status, limit: 100 })) {
-      const userId = Number(sub.metadata?.user_id);
-      if (!userId) continue;
-      const exists = await query("SELECT 1 FROM users WHERE id = $1", [userId]);
-      if (!exists.rows.length) continue;
+    for await (const sub of stripe.subscriptions.list({ status, limit: 100, expand: ["data.customer"] })) {
+      const customer = typeof sub.customer === "string" ? null : (sub.customer as Stripe.Customer);
+      const userId = await findUserIdForSubscription(sub.metadata?.user_id, customer?.email);
+      if (!userId) {
+        unmatched++;
+        continue;
+      }
       await saveSubscriptionFromStripe(userId, sub);
       synced++;
     }
   }
-  console.log(`[stripe-sync] synced ${synced} subscription(s) from Stripe`);
+  console.log(`[stripe-sync] synced ${synced} subscription(s); ${unmatched} had no matching app account`);
 }
 
 app.post("/api/billing/stripe-webhook", async (c) => {
@@ -416,8 +438,15 @@ app.post("/api/billing/stripe-webhook", async (c) => {
           break;
         }
 
-        const userId = session.metadata?.user_id;
-        if (!userId) break;
+        if (!session.subscription) break;
+        const userId = await findUserIdForSubscription(
+          session.metadata?.user_id,
+          session.customer_details?.email ?? session.customer_email
+        );
+        if (!userId) {
+          console.warn(`[stripe-webhook] no app account for checkout ${session.id}; hourly sync will retry`);
+          break;
+        }
 
         const sub = await stripe.subscriptions.retrieve(session.subscription as string);
         const plan = subscriptionPlan(sub);
@@ -3068,7 +3097,10 @@ async function startServer() {
     console.error("Migration error (non-fatal, continuing):", err);
   }
 
-  syncStripeSubscriptions().catch((err) => console.error("[stripe-sync] failed (non-fatal):", err));
+  const runStripeSync = () =>
+    syncStripeSubscriptions().catch((err) => console.error("[stripe-sync] failed (non-fatal):", err));
+  runStripeSync();
+  setInterval(runStripeSync, 60 * 60 * 1000);
 
   try {
     const ADMIN_EMAILS = ["romediastudios@gmail.com"];
