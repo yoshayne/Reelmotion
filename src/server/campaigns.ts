@@ -68,9 +68,19 @@ async function grantBonusMonth(subscriptionId: string): Promise<{ ok: boolean; n
     const end = sub.trial_end ?? item?.current_period_end;
     return { ok: true, nextChargeDate: end ? fmtDate(new Date(end * 1000)) : undefined };
   }
-  if (sub.status !== "active") return { ok: false, reason: `subscription is ${sub.status}` };
-  const periodEnd = item?.current_period_end;
+  // A dashboard "Add free trial" leaves a trial phase that ends at the current period end.
+  const scheduledTrial = sub.status === "trialing" && !!sub.schedule;
+  if (sub.status === "trialing" && !scheduledTrial) return { ok: false, reason: "already on a free trial" };
+  if (sub.status !== "active" && !scheduledTrial) return { ok: false, reason: `subscription is ${sub.status}` };
+  const periodEnd = sub.trial_end ?? item?.current_period_end;
   if (!periodEnd) return { ok: false, reason: "no billing period on subscription" };
+
+  // Stripe rejects trial_end changes on a subscription controlled by a schedule. Releasing the
+  // schedule detaches it and leaves the subscription exactly as it is now.
+  if (sub.schedule) {
+    const scheduleId = typeof sub.schedule === "string" ? sub.schedule : sub.schedule.id;
+    await stripe.subscriptionSchedules.release(scheduleId);
+  }
 
   // A trial on an active subscription defers the next invoice until trial_end, with no charge or credit now.
   const trialEnd = periodEnd + BONUS_DAYS * 86_400;
@@ -89,7 +99,7 @@ const CAMPAIGNS: Campaign[] = [
     id: "paid-bonus-month",
     name: "Current subscribers: free month",
     description:
-      "Adds a free month to every active paying subscription in Stripe (next charge moves back 30 days), then emails them the new date. Members already on a free trial are excluded.",
+      "Adds a free month to every paying subscription in Stripe (next charge moves back 30 days), then emails them the new date. Members on the December free trial are skipped.",
     subject: "A thank-you from ReelMotion: your next month is on us",
     marketing: false,
     available: () => true,
@@ -97,7 +107,7 @@ const CAMPAIGNS: Campaign[] = [
       SELECT DISTINCT ON (u.id) u.id, u.email, u.display_name, s.stripe_subscription_id
       FROM users u
       JOIN subscriptions s ON s.user_id = u.id
-      WHERE s.status = 'active' AND s.stripe_subscription_id IS NOT NULL
+      WHERE s.status IN ('active', 'trialing') AND s.stripe_subscription_id IS NOT NULL
         AND u.email IS NOT NULL AND u.email <> ''
       ORDER BY u.id, s.updated_at DESC`,
     prepare: (r) => grantBonusMonth(r.stripe_subscription_id!),
