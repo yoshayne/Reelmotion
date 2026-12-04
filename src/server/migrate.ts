@@ -118,6 +118,45 @@ export async function runMigrations() {
   // Kept early so a later migration failure can't block billing. The webhook writes stripe_price_id.
   await query(`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS stripe_price_id TEXT`);
 
+  // Lifecycle fields mirrored from Stripe so trials and scheduled cancellations show in analytics.
+  for (const col of [
+    "cancel_at_period_end BOOLEAN NOT NULL DEFAULT false",
+    "canceled_at TIMESTAMPTZ",
+    "ended_at TIMESTAMPTZ",
+    "trial_end TIMESTAMPTZ",
+    "started_at TIMESTAMPTZ",
+  ]) {
+    await query(`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS ${col}`);
+  }
+
+  // One row per paid Stripe invoice: the source of truth for revenue.
+  await query(`
+    CREATE TABLE IF NOT EXISTS payments (
+      stripe_invoice_id TEXT PRIMARY KEY,
+      stripe_subscription_id TEXT,
+      user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      customer_email TEXT,
+      amount_cents INTEGER NOT NULL,
+      currency TEXT NOT NULL DEFAULT 'usd',
+      billing_reason TEXT,
+      is_trial_conversion BOOLEAN NOT NULL DEFAULT false,
+      paid_at TIMESTAMPTZ NOT NULL
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS payments_paid_at_idx ON payments (paid_at)`);
+
+  // Seconds actually watched per viewer, title and day (logged as the player saves progress).
+  await query(`
+    CREATE TABLE IF NOT EXISTS watch_daily (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      video_id INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+      day DATE NOT NULL,
+      seconds REAL NOT NULL DEFAULT 0,
+      PRIMARY KEY (user_id, video_id, day)
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS watch_daily_day_idx ON watch_daily (day)`);
+
   // Email Station: per-user marketing opt-out and a record of who received each campaign.
   await query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS email_opt_out BOOLEAN NOT NULL DEFAULT false`);
   await query(`

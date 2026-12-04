@@ -59,6 +59,7 @@ import Stripe from "stripe";
 import { stripe, createCheckoutSession, createPortalSession, TRIAL_DAYS, TRIAL_PROMO_ENDS_AT, isTrialPromoActive } from "./stripe.js";
 import { subscriptionGrantsAccess, userHasAccess, getOptionalUser, HAD_SERVICE_SQL } from "./access.js";
 import { listCampaigns, sendTestCampaign, sendCampaign, verifyUnsubscribeToken } from "./campaigns.js";
+import { overview, details, parseRange, DETAIL_METRICS, type DetailMetric } from "./analytics.js";
 import { uploadFile, getPublicUrl, getSignedDownloadUrl, listFiles, logStorageError, STORAGE_VERSION } from "./storage.js";
 import { getCached, invalidateCache, redis } from "./redis.js";
 import { runMigrations } from "./migrate.js";
@@ -308,23 +309,31 @@ async function saveSubscriptionFromStripe(userId: number | string, sub: Stripe.S
     sub.items.data[0]?.price.id ?? null,
     period.start,
     period.end,
+    sub.cancel_at_period_end,
+    sub.canceled_at ? new Date(sub.canceled_at * 1000).toISOString() : null,
+    sub.trial_end ? new Date(sub.trial_end * 1000).toISOString() : null,
+    new Date(sub.start_date * 1000).toISOString(),
+    sub.ended_at ? new Date(sub.ended_at * 1000).toISOString() : null,
   ];
   const updated = await query(
     `UPDATE subscriptions SET
        plan = $2, status = $3, stripe_customer_id = $4,
        stripe_subscription_id = $5, stripe_price_id = $6,
-       period_start_date = $7, period_end_date = $8, updated_at = NOW()
+       period_start_date = $7, period_end_date = $8,
+       cancel_at_period_end = $9, canceled_at = $10, trial_end = $11, started_at = $12, ended_at = $13,
+       updated_at = NOW()
      WHERE id = COALESCE(
        (SELECT id FROM subscriptions WHERE stripe_subscription_id = $5 LIMIT 1),
-       (SELECT id FROM subscriptions WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 1)
+       (SELECT id FROM subscriptions WHERE user_id = $1 AND stripe_subscription_id IS NULL ORDER BY updated_at DESC LIMIT 1)
      )
      RETURNING id`,
     params
   );
   if (updated.rows.length === 0) {
     await query(
-      `INSERT INTO subscriptions (user_id, plan, status, stripe_customer_id, stripe_subscription_id, stripe_price_id, period_start_date, period_end_date)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      `INSERT INTO subscriptions (user_id, plan, status, stripe_customer_id, stripe_subscription_id, stripe_price_id,
+         period_start_date, period_end_date, cancel_at_period_end, canceled_at, trial_end, started_at, ended_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
       params
     );
   }
@@ -350,12 +359,68 @@ async function findUserIdForSubscription(userIdMeta: string | undefined, email: 
   return null;
 }
 
+function invoiceSubscriptionId(inv: Stripe.Invoice): string | null {
+  const legacy = (inv as unknown as { subscription?: string | { id: string } | null }).subscription;
+  const fromParent = inv.parent?.subscription_details?.subscription;
+  const id = legacy ?? fromParent ?? null;
+  return typeof id === "string" ? id : id?.id ?? null;
+}
+
+// Records a paid invoice (idempotent). $0 invoices, e.g. a trial starting, are ignored.
+async function recordPayment(inv: Stripe.Invoice) {
+  if (!inv.id || !inv.amount_paid || inv.amount_paid <= 0) return;
+  const subId = invoiceSubscriptionId(inv);
+  const email = inv.customer_email ?? null;
+
+  let userId: number | null = null;
+  if (subId) {
+    const row = await query<{ user_id: number }>(
+      "SELECT user_id FROM subscriptions WHERE stripe_subscription_id = $1 LIMIT 1",
+      [subId]
+    );
+    userId = row.rows[0]?.user_id ?? null;
+  }
+  if (!userId) userId = await findUserIdForSubscription(undefined, email);
+
+  // The first paid invoice of a subscription that had a trial is a trial conversion.
+  let isConversion = false;
+  if (subId && inv.billing_reason === "subscription_cycle") {
+    const earlier = await query("SELECT 1 FROM payments WHERE stripe_subscription_id = $1 LIMIT 1", [subId]);
+    if (!earlier.rows.length) {
+      const sub = await stripe.subscriptions.retrieve(subId);
+      isConversion = !!sub.trial_start && sub.metadata?.bonus_month_granted !== "true";
+    }
+  }
+
+  const paidAtSec = inv.status_transitions?.paid_at ?? inv.created;
+  await query(
+    `INSERT INTO payments (stripe_invoice_id, stripe_subscription_id, user_id, customer_email, amount_cents,
+       currency, billing_reason, is_trial_conversion, paid_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+     ON CONFLICT (stripe_invoice_id) DO NOTHING`,
+    [inv.id, subId, userId, email, inv.amount_paid, inv.currency ?? "usd", inv.billing_reason ?? null,
+      isConversion, new Date(paidAtSec * 1000).toISOString()]
+  );
+}
+
+async function syncStripePayments() {
+  const since = Math.floor(Date.now() / 1000) - 366 * 86_400;
+  const invoices: Stripe.Invoice[] = [];
+  for await (const inv of stripe.invoices.list({ status: "paid", created: { gte: since }, limit: 100 })) {
+    invoices.push(inv);
+  }
+  // Oldest first, so a subscription's first paid invoice is seen before its renewals.
+  invoices.sort((a, b) => a.created - b.created);
+  for (const inv of invoices) await recordPayment(inv);
+  console.log(`[stripe-sync] checked ${invoices.length} paid invoice(s) from the last year`);
+}
+
 // Backfills subscribers whose checkout webhook failed or who paid via a Payment Link.
 // Idempotent; runs at startup and hourly.
 async function syncStripeSubscriptions() {
   let synced = 0;
   let unmatched = 0;
-  for (const status of ["active", "trialing", "past_due"] as const) {
+  for (const status of ["active", "trialing", "past_due", "canceled"] as const) {
     for await (const sub of stripe.subscriptions.list({ status, limit: 100, expand: ["data.customer"] })) {
       const customer = typeof sub.customer === "string" ? null : (sub.customer as Stripe.Customer);
       const userId = await findUserIdForSubscription(sub.metadata?.user_id, customer?.email);
@@ -581,7 +646,8 @@ app.post("/api/billing/stripe-webhook", async (c) => {
       case "customer.subscription.deleted": {
         const sub = event.data.object as unknown as Stripe.Subscription & { current_period_end: number };
         const result = await query<{ user_id: number; period_end_date: string }>(
-          `UPDATE subscriptions SET status = 'canceled', updated_at = NOW()
+          `UPDATE subscriptions SET status = 'canceled', ended_at = NOW(),
+             canceled_at = COALESCE(canceled_at, NOW()), cancel_at_period_end = false, updated_at = NOW()
            WHERE stripe_subscription_id = $1 RETURNING user_id, period_end_date`,
           [sub.id]
         );
@@ -637,6 +703,7 @@ app.post("/api/billing/stripe-webhook", async (c) => {
           billing_reason?: string;
           parent?: { subscription_details?: { subscription?: string | null } };
         };
+        await recordPayment(event.data.object as Stripe.Invoice);
         // Only send receipt on renewals (not the initial checkout — that gets the confirmation email)
         if (invoice.billing_reason === "subscription_create") break;
         const subId = invoice.subscription ?? invoice.parent?.subscription_details?.subscription ?? null;
@@ -1143,6 +1210,25 @@ app.post("/api/playback-history", clerkAuth, async (c) => {
     mux_duration?: number;
   }>();
 
+  // Count real viewing time: forward progress since the previous save, if that save was recent.
+  // Seeks and resumed sessions add nothing; the player saves about every 15 seconds.
+  const prev = await query<{ last_position_seconds: number; last_watched_at: string | null }>(
+    "SELECT last_position_seconds, last_watched_at FROM playback_history WHERE user_id = $1 AND video_id = $2",
+    [user.id, body.video_id]
+  );
+  const prevRow = prev.rows[0];
+  if (prevRow?.last_watched_at) {
+    const sinceLastSave = (Date.now() - new Date(prevRow.last_watched_at).getTime()) / 1000;
+    const progressed = Number(body.last_position_seconds) - Number(prevRow.last_position_seconds);
+    if (progressed > 0 && sinceLastSave <= 120 && progressed <= sinceLastSave + 5) {
+      await query(
+        `INSERT INTO watch_daily (user_id, video_id, day, seconds) VALUES ($1, $2, CURRENT_DATE, $3)
+         ON CONFLICT (user_id, video_id, day) DO UPDATE SET seconds = watch_daily.seconds + EXCLUDED.seconds`,
+        [user.id, body.video_id, progressed]
+      ).catch((err) => console.error("watch_daily insert failed:", err));
+    }
+  }
+
   await query(
     `INSERT INTO playback_history (user_id, video_id, last_position_seconds, completed, last_watched_at)
      VALUES ($1, $2, $3, $4, NOW())
@@ -1506,12 +1592,17 @@ app.post("/api/admin/upload-image", clerkAuth, adminAuth, async (c) => {
 // Subscribers
 app.get("/api/admin/subscribers", clerkAuth, adminAuth, async (c) => {
   const result = await query(
-    `SELECT u.id, u.email, u.display_name, u.avatar_url, u.created_at,
-       s.plan, s.status, s.stripe_customer_id, s.stripe_subscription_id,
-       s.period_start_date, s.period_end_date
-     FROM users u
-     JOIN subscriptions s ON s.user_id = u.id
-     ORDER BY u.created_at DESC`
+    `SELECT * FROM (
+       SELECT DISTINCT ON (u.id) u.id, u.email, u.display_name, u.avatar_url, u.created_at,
+         s.plan, s.status, s.stripe_customer_id, s.stripe_subscription_id,
+         s.period_start_date, s.period_end_date, s.cancel_at_period_end, s.trial_end
+       FROM users u
+       JOIN subscriptions s ON s.user_id = u.id
+       ORDER BY u.id,
+         (s.status IN ('active', 'trialing', 'past_due')) DESC,
+         s.updated_at DESC
+     ) latest
+     ORDER BY created_at DESC`
   );
   return c.json(result.rows);
 });
@@ -1793,6 +1884,17 @@ app.get("/api/admin/analytics/kpis", clerkAuth, adminAuth, async (c) => {
     totalSeries: Number(contentStats.rows[0].series),
     churnRate: Math.round(churnRate * 10) / 10,
   });
+});
+
+app.get("/api/admin/analytics/overview", clerkAuth, adminAuth, async (c) => {
+  const days = parseRange(c.req.query("days")) ?? 30;
+  return c.json(await overview(days));
+});
+
+app.get("/api/admin/analytics/details/:metric", clerkAuth, adminAuth, async (c) => {
+  const metric = c.req.param("metric") as DetailMetric;
+  if (!DETAIL_METRICS.includes(metric)) return c.json({ error: "Unknown metric" }, 404);
+  return c.json(await details(metric, parseRange(c.req.query("days"))));
 });
 
 app.get("/api/admin/analytics/charts", clerkAuth, adminAuth, async (c) => {
@@ -3305,7 +3407,9 @@ async function startServer() {
   }
 
   const runStripeSync = () =>
-    syncStripeSubscriptions().catch((err) => console.error("[stripe-sync] failed (non-fatal):", err));
+    syncStripeSubscriptions()
+      .then(() => syncStripePayments())
+      .catch((err) => console.error("[stripe-sync] failed (non-fatal):", err));
   runStripeSync();
   setInterval(runStripeSync, 60 * 60 * 1000);
 
