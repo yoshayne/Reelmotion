@@ -2,6 +2,7 @@ import { useEffect, useState, useCallback } from "react";
 import { Link, useNavigate } from "react-router";
 import { useAdminRole } from "@/react-app/hooks/useAdminRole";
 import { apiFetch } from "@/react-app/utils/api";
+import RoyaltyCatalog from "@/react-app/pages/admin/RoyaltyCatalog";
 import {
   ChevronLeft, Plus, Pencil, Trash2, DollarSign, Clock,
   CheckCircle, AlertCircle, Play, X, ChevronDown, ChevronUp,
@@ -67,13 +68,6 @@ interface Overview {
   pendingAmount: number;
   paidStatements: number;
   paidAmount: number;
-  contentBreakdown: {
-    videoId: number;
-    videoTitle: string;
-    watchHours: number;
-    watchSharePercent: number;
-    estimatedRevenue: number;
-  }[];
 }
 
 interface VideoOption { id: number; title: string; content_type: string; }
@@ -155,6 +149,18 @@ export default function AdminRoyalties() {
   }, [isCreator, selectedPeriod]);
 
   useEffect(() => { loadAll(); }, [isCreator]);
+
+  // Refreshes people and assignments without the full-page loading state (keeps open series open).
+  const refreshRights = useCallback(async () => {
+    const [ov, h, vr] = await Promise.all([
+      apiFetch("/api/admin/royalties/overview").then(r => r.json() as Promise<Overview>),
+      apiFetch("/api/admin/rights-holders").then(r => r.json() as Promise<RightsHolder[]>),
+      apiFetch("/api/admin/video-rights").then(r => r.json() as Promise<VideoRight[]>),
+    ]);
+    setOverview(ov);
+    setHolders(h);
+    setVideoRights(vr);
+  }, []);
 
   useEffect(() => {
     if (!isCreator || !selectedPeriod) return;
@@ -310,8 +316,8 @@ export default function AdminRoyalties() {
                 {/* KPI strip */}
                 <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
                   {[
-                    { label: "Monthly Revenue Pool", value: currency(overview.revenuePool), icon: DollarSign, color: "text-emerald-400" },
-                    { label: "Total Watch Hours", value: `${overview.totalWatchHours.toFixed(1)}h`, icon: Clock, color: "text-blue-400" },
+                    { label: "Revenue Collected This Month", value: currency(overview.revenuePool), icon: DollarSign, color: "text-emerald-400" },
+                    { label: "Watch Hours This Month", value: `${overview.totalWatchHours.toFixed(1)}h`, icon: Clock, color: "text-blue-400" },
                     { label: "Pending Payouts", value: currency(overview.pendingAmount), icon: AlertCircle, color: "text-yellow-400" },
                     { label: "Paid Out (All Time)", value: currency(overview.paidAmount), icon: CheckCircle, color: "text-emerald-400" },
                   ].map(({ label, value, icon: Icon, color }) => (
@@ -349,45 +355,10 @@ export default function AdminRoyalties() {
                   </div>
                 </div>
 
-                {/* Content breakdown */}
-                <div>
-                  <h2 className="font-bold mb-1">Revenue Distribution</h2>
-                  <p className="text-xs text-gray-500 mb-4">
-                    How this month's pool distributes across rights-assigned content by watch share
-                  </p>
-                  {overview.contentBreakdown.length === 0 ? (
-                    <div className="bg-gray-900/50 border border-gray-800 rounded-xl p-8 text-center">
-                      <p className="text-gray-500 text-sm">No rights-assigned content yet.</p>
-                      <p className="text-gray-600 text-xs mt-1">
-                        Go to Rights & Holders to assign royalty percentages to videos.
-                      </p>
-                    </div>
-                  ) : (
-                    <div className="space-y-2">
-                      {overview.contentBreakdown.map(item => (
-                        <div key={item.videoId} className="flex items-center gap-4 p-3 bg-gray-900/50 border border-gray-800 rounded-xl">
-                          <Play className="w-4 h-4 text-gray-600 flex-shrink-0" />
-                          <div className="flex-1 min-w-0">
-                            <p className="text-sm font-medium truncate">{item.videoTitle}</p>
-                            <div className="flex items-center gap-3 mt-1.5">
-                              <div className="flex-1 h-1.5 bg-gray-800 rounded-full overflow-hidden">
-                                <div
-                                  className="h-full bg-red-600 rounded-full"
-                                  style={{ width: `${Math.min(item.watchSharePercent, 100)}%` }}
-                                />
-                              </div>
-                              <span className="text-xs text-gray-500 flex-shrink-0">{item.watchSharePercent}%</span>
-                            </div>
-                          </div>
-                          <div className="text-right flex-shrink-0">
-                            <p className="text-sm font-bold text-emerald-400">{currency(item.estimatedRevenue)}</p>
-                            <p className="text-xs text-gray-600">{item.watchHours.toFixed(1)}h</p>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
+                <RoyaltyCatalog
+                  holders={holders.map(h => ({ id: h.id, name: h.name }))}
+                  onHoldersChanged={refreshRights}
+                />
               </div>
             )}
 

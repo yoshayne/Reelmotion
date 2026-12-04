@@ -158,8 +158,66 @@ function ChartCard({ title, subtitle, wide, children }: { title: string; subtitl
   );
 }
 
+interface SyncResult {
+  subscriptions: { synced: number; unmatched: number; errors: string[] };
+  payments: { checked: number; newlyRecorded: number; totalRecorded: number; errors: string[] };
+}
+
+function StripeSyncButton({ onDone }: { onDone: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<SyncResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const run = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await apiFetch("/api/admin/stripe/sync", { method: "POST" });
+      if (!res.ok) throw new Error(res.status === 403 ? "Only admins can sync." : "Sync failed.");
+      setResult((await res.json()) as SyncResult);
+      onDone();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Sync failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const errors = result ? [...result.subscriptions.errors, ...result.payments.errors] : [];
+  return (
+    <div className="flex flex-col items-end gap-1">
+      <button
+        onClick={run}
+        disabled={busy}
+        className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-gray-700 text-sm hover:border-gray-500 disabled:opacity-50"
+      >
+        <RefreshCw className={`w-4 h-4 ${busy ? "animate-spin" : ""}`} />
+        {busy ? "Syncing with Stripe…" : "Sync with Stripe"}
+      </button>
+      {error && <p className="text-xs text-red-400">{error}</p>}
+      {result && (
+        <div className="text-xs text-gray-400 text-right max-w-sm">
+          <p>
+            {result.subscriptions.synced} subscriptions synced
+            {result.subscriptions.unmatched > 0 ? ` · ${result.subscriptions.unmatched} not matched to an account` : ""}
+          </p>
+          <p>
+            {result.payments.checked} Stripe payments checked · {result.payments.newlyRecorded} newly recorded · {result.payments.totalRecorded} on file
+          </p>
+          {errors.length > 0 && (
+            <ul className="text-red-400 mt-1 space-y-0.5">
+              {errors.slice(0, 5).map((e) => <li key={e} className="break-words">{e}</li>)}
+            </ul>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function AdminDashboard() {
-  const { isCreator, isChecking } = useAdminRole();
+  const { isAdmin, isCreator, isChecking } = useAdminRole();
+  const [reloadKey, setReloadKey] = useState(0);
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const days = RANGES.some((r) => String(r.days) === params.get("days")) ? Number(params.get("days")) : 30;
@@ -182,7 +240,7 @@ export default function AdminDashboard() {
       })
       .catch((e: Error) => setError(e.message))
       .finally(() => setLoading(false));
-  }, [isCreator, days]);
+  }, [isCreator, days, reloadKey]);
 
   const rangeLabel = RANGES.find((r) => r.days === days)?.label ?? `${days} days`;
   const detail = (metric: string, range: number | "all" = days) => `/admin/metrics/${metric}?days=${range}`;
@@ -231,16 +289,19 @@ export default function AdminDashboard() {
             <h1 className="text-2xl font-black">ReelMotion Insights</h1>
             <p className="text-gray-500 text-sm mt-1">Activity for the last {rangeLabel} · compared with the {rangeLabel} before</p>
           </div>
-          <div className="flex flex-wrap gap-1 bg-gray-900 border border-gray-800 rounded-xl p-1" role="group" aria-label="Date range">
-            {RANGES.map((r) => (
-              <button
-                key={r.days}
-                onClick={() => setParams({ days: String(r.days) })}
-                className={`px-3 py-1.5 rounded-lg text-sm transition-colors ${r.days === days ? "bg-red-600 text-white font-bold" : "text-gray-400 hover:text-white"}`}
-              >
-                {r.label}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-start gap-3">
+            <div className="flex flex-wrap gap-1 bg-gray-900 border border-gray-800 rounded-xl p-1" role="group" aria-label="Date range">
+              {RANGES.map((r) => (
+                <button
+                  key={r.days}
+                  onClick={() => setParams({ days: String(r.days) })}
+                  className={`px-3 py-1.5 rounded-lg text-sm transition-colors ${r.days === days ? "bg-red-600 text-white font-bold" : "text-gray-400 hover:text-white"}`}
+                >
+                  {r.label}
+                </button>
+              ))}
+            </div>
+            {isAdmin && <StripeSyncButton onDone={() => setReloadKey((k) => k + 1)} />}
           </div>
         </div>
 

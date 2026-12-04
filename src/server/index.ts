@@ -60,6 +60,7 @@ import { stripe, createCheckoutSession, createPortalSession, TRIAL_DAYS, TRIAL_P
 import { subscriptionGrantsAccess, userHasAccess, getOptionalUser, HAD_SERVICE_SQL } from "./access.js";
 import { listCampaigns, sendTestCampaign, sendCampaign, verifyUnsubscribeToken } from "./campaigns.js";
 import { overview, details, parseRange, DETAIL_METRICS, type DetailMetric } from "./analytics.js";
+import { computeCatalog, parsePeriod } from "./royalties.js";
 import { uploadFile, getPublicUrl, getSignedDownloadUrl, listFiles, logStorageError, STORAGE_VERSION } from "./storage.js";
 import { getCached, invalidateCache, redis } from "./redis.js";
 import { runMigrations } from "./migrate.js";
@@ -411,8 +412,20 @@ async function syncStripePayments() {
   }
   // Oldest first, so a subscription's first paid invoice is seen before its renewals.
   invoices.sort((a, b) => a.created - b.created);
-  for (const inv of invoices) await recordPayment(inv);
-  console.log(`[stripe-sync] checked ${invoices.length} paid invoice(s) from the last year`);
+  const before = await query<{ n: number }>("SELECT COUNT(*)::int AS n FROM payments");
+  const errors: string[] = [];
+  for (const inv of invoices) {
+    try {
+      await recordPayment(inv);
+    } catch (err) {
+      errors.push(`${inv.id}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  const after = await query<{ n: number }>("SELECT COUNT(*)::int AS n FROM payments");
+  const result = { checked: invoices.length, newlyRecorded: after.rows[0].n - before.rows[0].n, totalRecorded: after.rows[0].n, errors };
+  console.log(`[stripe-sync] payments: checked ${result.checked}, new ${result.newlyRecorded}, errors ${errors.length}`);
+  for (const e of errors.slice(0, 5)) console.error(`[stripe-sync] payment error ${e}`);
+  return result;
 }
 
 // Backfills subscribers whose checkout webhook failed or who paid via a Payment Link.
@@ -420,6 +433,7 @@ async function syncStripePayments() {
 async function syncStripeSubscriptions() {
   let synced = 0;
   let unmatched = 0;
+  const errors: string[] = [];
   for (const status of ["active", "trialing", "past_due", "canceled"] as const) {
     for await (const sub of stripe.subscriptions.list({ status, limit: 100, expand: ["data.customer"] })) {
       const customer = typeof sub.customer === "string" ? null : (sub.customer as Stripe.Customer);
@@ -428,11 +442,17 @@ async function syncStripeSubscriptions() {
         unmatched++;
         continue;
       }
-      await saveSubscriptionFromStripe(userId, sub);
-      synced++;
+      try {
+        await saveSubscriptionFromStripe(userId, sub);
+        synced++;
+      } catch (err) {
+        errors.push(`${sub.id}: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
   }
-  console.log(`[stripe-sync] synced ${synced} subscription(s); ${unmatched} had no matching app account`);
+  console.log(`[stripe-sync] synced ${synced} subscription(s); ${unmatched} had no matching app account; ${errors.length} error(s)`);
+  for (const e of errors.slice(0, 5)) console.error(`[stripe-sync] subscription error ${e}`);
+  return { synced, unmatched, errors };
 }
 
 app.post("/api/billing/stripe-webhook", async (c) => {
@@ -1655,6 +1675,16 @@ app.post("/api/admin/subscribers/link", clerkAuth, requireAdmin, async (c) => {
   }
 });
 
+// Runs the Stripe sync on demand and reports exactly what happened.
+app.post("/api/admin/stripe/sync", clerkAuth, requireAdmin, async (c) => {
+  const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+  const [subscriptions, payments] = await Promise.all([
+    syncStripeSubscriptions().catch((err) => ({ synced: 0, unmatched: 0, errors: [errorText(err)] })),
+    syncStripePayments().catch((err) => ({ checked: 0, newlyRecorded: 0, totalRecorded: 0, errors: [errorText(err)] })),
+  ]);
+  return c.json({ subscriptions, payments });
+});
+
 // ─── Email Station ───────────────────────────────────────────────────────────
 
 app.get("/api/admin/email-campaigns", clerkAuth, requireAdmin, async (c) => {
@@ -2148,21 +2178,6 @@ app.get("/api/admin/analytics/acquisition", clerkAuth, adminAuth, async (c) => {
 
 // ─── Royalty Engine ──────────────────────────────────────────────────────────
 
-const MONTHLY_PLAN_PRICE = 4.99;
-const YEARLY_PLAN_PRICE = 24.99;
-
-async function computeRevenuePool(): Promise<number> {
-  const result = await query<{ monthly_count: string; yearly_count: string }>(`
-    SELECT
-      COUNT(*) FILTER (WHERE status = 'active' AND plan = 'monthly')::text AS monthly_count,
-      COUNT(*) FILTER (WHERE status = 'active' AND plan = 'yearly')::text AS yearly_count
-    FROM subscriptions
-  `);
-  const m = Number(result.rows[0].monthly_count);
-  const y = Number(result.rows[0].yearly_count);
-  return Math.round((m * MONTHLY_PLAN_PRICE + (y * YEARLY_PLAN_PRICE) / 12) * 100) / 100;
-}
-
 // Rights holders CRUD
 app.get("/api/admin/rights-holders", clerkAuth, adminAuth, async (c) => {
   const result = await query(`
@@ -2270,49 +2285,33 @@ app.post("/api/admin/video-rights/series", clerkAuth, adminAuth, async (c) => {
   return c.json({ assigned: inserted.length, records: inserted });
 });
 
-// Royalty overview
+// Royalty overview: payout totals plus this month's catalog figures.
 app.get("/api/admin/royalties/overview", clerkAuth, adminAuth, async (c) => {
-  const [pool, statements, watchTotals] = await Promise.all([
-    computeRevenuePool(),
+  const [catalog, statements] = await Promise.all([
+    computeCatalog(parsePeriod(undefined)),
     query<{ status: string; total: string; count: string }>(`
       SELECT status, SUM(net_amount)::real AS total, COUNT(*)::text AS count
       FROM royalty_statements GROUP BY status
     `),
-    query<{ video_id: string; video_title: string; watch_hours: string }>(`
-      SELECT v.id::text AS video_id, v.title AS video_title,
-             ROUND(SUM(ph.last_position_seconds)::numeric / 3600.0, 4)::real AS watch_hours
-      FROM videos v
-      JOIN video_rights vr ON vr.video_id = v.id
-      LEFT JOIN playback_history ph ON ph.video_id = v.id
-      WHERE v.is_published = true
-      GROUP BY v.id, v.title
-      ORDER BY watch_hours DESC
-    `),
   ]);
-
-  const totalHours = watchTotals.rows.reduce((s, r) => s + Number(r.watch_hours), 0);
   const pending = statements.rows.find(r => r.status === "pending");
   const paid = statements.rows.find(r => r.status === "paid");
 
-  const contentBreakdown = watchTotals.rows.map(r => ({
-    videoId: Number(r.video_id),
-    videoTitle: r.video_title,
-    watchHours: Number(r.watch_hours),
-    watchSharePercent: totalHours > 0 ? Math.round((Number(r.watch_hours) / totalHours) * 1000) / 10 : 0,
-    estimatedRevenue: totalHours > 0
-      ? Math.round((Number(r.watch_hours) / totalHours) * pool * 100) / 100
-      : 0,
-  }));
-
   return c.json({
-    revenuePool: pool,
-    totalWatchHours: Math.round(totalHours * 10) / 10,
+    revenuePool: catalog.revenuePool,
+    totalWatchHours: catalog.totalWatchHours,
     pendingStatements: Number(pending?.count ?? 0),
     pendingAmount: Math.round((Number(pending?.total ?? 0)) * 100) / 100,
     paidStatements: Number(paid?.count ?? 0),
     paidAmount: Math.round((Number(paid?.total ?? 0)) * 100) / 100,
-    contentBreakdown,
   });
+});
+
+// Every video grouped by series, with its revenue share and attached rights holders.
+app.get("/api/admin/royalties/catalog", clerkAuth, adminAuth, async (c) => {
+  const catalog = await computeCatalog(parsePeriod(c.req.query("period")));
+  const { allVideos: _all, ...rest } = catalog;
+  return c.json(rest);
 });
 
 // Generate royalty statements for current period
@@ -2330,48 +2329,28 @@ app.post("/api/admin/royalties/calculate", clerkAuth, adminAuth, async (c) => {
     return c.json({ error: `Statements for ${period} already exist` }, 409);
   }
 
-  const pool = await computeRevenuePool();
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(period)) return c.json({ error: "Period must look like 2026-12" }, 400);
 
-  // Get all videos with rights assignments + their watch hours
-  const rights = await query<{
-    video_id: string; video_title: string; rights_holder_id: string;
-    royalty_percent: string; watch_hours: string;
-  }>(`
-    SELECT
-      v.id::text AS video_id, v.title AS video_title,
-      vr.rights_holder_id::text, vr.royalty_percent::text,
-      COALESCE(ROUND(SUM(ph.last_position_seconds)::numeric / 3600.0, 4), 0)::text AS watch_hours
-    FROM video_rights vr
-    JOIN videos v ON v.id = vr.video_id
-    LEFT JOIN playback_history ph ON ph.video_id = v.id
-    WHERE v.is_published = true
-    GROUP BY v.id, v.title, vr.rights_holder_id, vr.royalty_percent
-  `);
-
-  // Total watch hours across all rights-assigned content
-  const totalHours = rights.rows.reduce((s, r) => s + Number(r.watch_hours), 0);
-
-  if (rights.rows.length === 0 || totalHours === 0) {
-    return c.json({ error: "No rights-assigned content with watch data found" }, 400);
-  }
+  // Same numbers as the catalog view: the month's collected revenue split by watch share.
+  const catalog = await computeCatalog(period);
+  const assigned = catalog.allVideos.filter((v) => v.rights.length > 0);
+  if (assigned.length === 0) return c.json({ error: "No videos have a rights holder attached yet" }, 400);
+  if (catalog.revenuePool === 0) return c.json({ error: `No revenue was collected in ${period}` }, 400);
+  if (catalog.totalWatchHours === 0) return c.json({ error: `No watch time was recorded in ${period}` }, 400);
 
   const inserted: unknown[] = [];
-  for (const r of rights.rows) {
-    const watchHours = Number(r.watch_hours);
-    const sharePercent = Math.round((watchHours / totalHours) * 1000) / 10;
-    const grossAmount = Math.round((watchHours / totalHours) * pool * 100) / 100;
-    const royaltyPercent = Number(r.royalty_percent);
-    const netAmount = Math.round(grossAmount * (royaltyPercent / 100) * 100) / 100;
-
-    const stmt = await query(
-      `INSERT INTO royalty_statements
-       (period, rights_holder_id, video_id, video_title, watch_hours, watch_share_percent,
-        revenue_pool, gross_amount, royalty_percent, net_amount, status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'pending') RETURNING *`,
-      [period, r.rights_holder_id, r.video_id, r.video_title, watchHours,
-       sharePercent, pool, grossAmount, royaltyPercent, netAmount]
-    );
-    inserted.push(stmt.rows[0]);
+  for (const v of assigned) {
+    for (const r of v.rights) {
+      const stmt = await query(
+        `INSERT INTO royalty_statements
+         (period, rights_holder_id, video_id, video_title, watch_hours, watch_share_percent,
+          revenue_pool, gross_amount, royalty_percent, net_amount, status)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'pending') RETURNING *`,
+        [period, r.rights_holder_id, v.id, v.title, v.watch_hours, v.share_percent,
+         catalog.revenuePool, v.revenue, r.royalty_percent, r.payout]
+      );
+      inserted.push(stmt.rows[0]);
+    }
   }
 
   return c.json({ period, generated: inserted.length, statements: inserted });
@@ -3406,10 +3385,11 @@ async function startServer() {
     console.error("Migration error (non-fatal, continuing):", err);
   }
 
-  const runStripeSync = () =>
-    syncStripeSubscriptions()
-      .then(() => syncStripePayments())
-      .catch((err) => console.error("[stripe-sync] failed (non-fatal):", err));
+  // Independent, so a subscription sync failure can't stop payments from being recorded.
+  const runStripeSync = () => {
+    syncStripeSubscriptions().catch((err) => console.error("[stripe-sync] subscriptions failed (non-fatal):", err));
+    syncStripePayments().catch((err) => console.error("[stripe-sync] payments failed (non-fatal):", err));
+  };
   runStripeSync();
   setInterval(runStripeSync, 60 * 60 * 1000);
 
