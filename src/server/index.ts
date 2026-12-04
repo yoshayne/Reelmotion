@@ -61,6 +61,7 @@ import { subscriptionGrantsAccess, userHasAccess, getOptionalUser, HAD_SERVICE_S
 import { listCampaigns, sendTestCampaign, sendCampaign, verifyUnsubscribeToken } from "./campaigns.js";
 import { overview, details, parseRange, DETAIL_METRICS, type DetailMetric } from "./analytics.js";
 import { computeCatalog, parsePeriod } from "./royalties.js";
+import { isReelmotionEvent, isReelmotionInvoice, isReelmotionSubscription } from "./stripeScope.js";
 import { uploadFile, getPublicUrl, getSignedDownloadUrl, listFiles, logStorageError, STORAGE_VERSION } from "./storage.js";
 import { getCached, invalidateCache, redis } from "./redis.js";
 import { runMigrations } from "./migrate.js";
@@ -370,6 +371,7 @@ function invoiceSubscriptionId(inv: Stripe.Invoice): string | null {
 // Records a paid invoice (idempotent). $0 invoices, e.g. a trial starting, are ignored.
 async function recordPayment(inv: Stripe.Invoice) {
   if (!inv.id || !inv.amount_paid || inv.amount_paid <= 0) return;
+  if (!(await isReelmotionInvoice(inv))) return;
   const subId = invoiceSubscriptionId(inv);
   const email = inv.customer_email ?? null;
 
@@ -414,15 +416,28 @@ async function syncStripePayments() {
   invoices.sort((a, b) => a.created - b.created);
   const before = await query<{ n: number }>("SELECT COUNT(*)::int AS n FROM payments");
   const errors: string[] = [];
+  let otherBusiness = 0;
   for (const inv of invoices) {
     try {
+      if (!(await isReelmotionInvoice(inv))) {
+        // Earlier versions recorded every invoice on the shared account; drop those.
+        await query("DELETE FROM payments WHERE stripe_invoice_id = $1", [inv.id]);
+        otherBusiness++;
+        continue;
+      }
       await recordPayment(inv);
     } catch (err) {
       errors.push(`${inv.id}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   const after = await query<{ n: number }>("SELECT COUNT(*)::int AS n FROM payments");
-  const result = { checked: invoices.length, newlyRecorded: after.rows[0].n - before.rows[0].n, totalRecorded: after.rows[0].n, errors };
+  const result = {
+    checked: invoices.length,
+    otherBusiness,
+    newlyRecorded: after.rows[0].n - before.rows[0].n,
+    totalRecorded: after.rows[0].n,
+    errors,
+  };
   console.log(`[stripe-sync] payments: checked ${result.checked}, new ${result.newlyRecorded}, errors ${errors.length}`);
   for (const e of errors.slice(0, 5)) console.error(`[stripe-sync] payment error ${e}`);
   return result;
@@ -436,6 +451,11 @@ async function syncStripeSubscriptions() {
   const errors: string[] = [];
   for (const status of ["active", "trialing", "past_due", "canceled"] as const) {
     for await (const sub of stripe.subscriptions.list({ status, limit: 100, expand: ["data.customer"] })) {
+      if (!(await isReelmotionSubscription(sub))) {
+        // Earlier versions could link another business's subscription by email; remove it.
+        await query("DELETE FROM subscriptions WHERE stripe_subscription_id = $1", [sub.id]);
+        continue;
+      }
       const customer = typeof sub.customer === "string" ? null : (sub.customer as Stripe.Customer);
       const userId = await findUserIdForSubscription(sub.metadata?.user_id, customer?.email);
       if (!userId) {
@@ -465,6 +485,14 @@ app.post("/api/billing/stripe-webhook", async (c) => {
   } catch (err) {
     console.error("Stripe webhook signature error:", err);
     return c.json({ error: "Invalid signature" }, 400);
+  }
+
+  // The Stripe account is shared with other businesses; acknowledge and ignore their events.
+  try {
+    if (!(await isReelmotionEvent(event))) return c.json({ received: true, ignored: true });
+  } catch (err) {
+    console.error("[stripe-webhook] couldn't check whether event belongs to ReelMotion:", err);
+    return c.json({ error: "Scope check failed" }, 500); // Stripe will retry
   }
 
   // Stripe retries deliveries; skip events we've already processed. If the dedupe table is
@@ -1680,7 +1708,7 @@ app.post("/api/admin/stripe/sync", clerkAuth, requireAdmin, async (c) => {
   const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
   const [subscriptions, payments] = await Promise.all([
     syncStripeSubscriptions().catch((err) => ({ synced: 0, unmatched: 0, errors: [errorText(err)] })),
-    syncStripePayments().catch((err) => ({ checked: 0, newlyRecorded: 0, totalRecorded: 0, errors: [errorText(err)] })),
+    syncStripePayments().catch((err) => ({ checked: 0, otherBusiness: 0, newlyRecorded: 0, totalRecorded: 0, errors: [errorText(err)] })),
   ]);
   return c.json({ subscriptions, payments });
 });

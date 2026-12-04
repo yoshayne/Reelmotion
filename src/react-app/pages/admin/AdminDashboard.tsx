@@ -160,7 +160,7 @@ function ChartCard({ title, subtitle, wide, children }: { title: string; subtitl
 
 interface SyncResult {
   subscriptions: { synced: number; unmatched: number; errors: string[] };
-  payments: { checked: number; newlyRecorded: number; totalRecorded: number; errors: string[] };
+  payments: { checked: number; otherBusiness: number; newlyRecorded: number; totalRecorded: number; errors: string[] };
 }
 
 function StripeSyncButton({ onDone }: { onDone: () => void }) {
@@ -202,7 +202,7 @@ function StripeSyncButton({ onDone }: { onDone: () => void }) {
             {result.subscriptions.unmatched > 0 ? ` · ${result.subscriptions.unmatched} not matched to an account` : ""}
           </p>
           <p>
-            {result.payments.checked} Stripe payments checked · {result.payments.newlyRecorded} newly recorded · {result.payments.totalRecorded} on file
+            {result.payments.checked} Stripe payments checked · {result.payments.otherBusiness} from other businesses skipped · {result.payments.totalRecorded} ReelMotion payments on file
           </p>
           {errors.length > 0 && (
             <ul className="text-red-400 mt-1 space-y-0.5">
