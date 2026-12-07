@@ -208,6 +208,35 @@ app.post("/api/webhooks/clerk", async (c) => {
     const { type, data } = evt;
     console.log("Clerk webhook received:", type);
 
+    // Deleted through Clerk itself (e.g. its profile screen or dashboard), not through the app.
+    if (type === "user.deleted") {
+      const existing = await query<{ id: number; email: string | null; display_name: string | null }>(
+        "SELECT id, email, display_name FROM users WHERE clerk_user_id = $1",
+        [data.id]
+      );
+      const u = existing.rows[0];
+      if (u) {
+        const subs = await query<{ stripe_subscription_id: string }>(
+          `SELECT stripe_subscription_id FROM subscriptions
+           WHERE user_id = $1 AND stripe_subscription_id IS NOT NULL AND status IN ('active', 'trialing', 'past_due')`,
+          [u.id]
+        );
+        for (const s of subs.rows) {
+          await stripe.subscriptions.cancel(s.stripe_subscription_id).catch((err) =>
+            console.error("[clerk-webhook] couldn't cancel Stripe subscription:", err));
+        }
+        await recordAccountDeletion(u.id, "clerk");
+        await query("DELETE FROM users WHERE id = $1", [u.id]);
+        email.notifyAdmin(`Account deleted: ${u.email ?? data.id}`, "ACCOUNT DELETED", "A member deleted their account", [
+          ["Email", u.email],
+          ["Name", u.display_name],
+          ["Deleted via", "Clerk account settings"],
+          ["Subscription canceled", subs.rows.length ? "Yes" : "No subscription"],
+        ], "warning").catch(() => {});
+      }
+      return c.json({ success: true });
+    }
+
     // Only handle user events — other event types (email.created, session.*, etc.) have different shapes
     if (type !== "user.created" && type !== "user.updated") {
       return c.json({ success: true });
@@ -254,6 +283,29 @@ app.post("/api/webhooks/clerk", async (c) => {
     return c.json({ error: "Invalid webhook" }, 400);
   }
 });
+
+// Saves who is being deleted, before their row is removed. Never blocks the deletion.
+async function recordAccountDeletion(userId: number, source: "self" | "admin" | "clerk", deletedBy?: string) {
+  try {
+    await query(
+      `INSERT INTO account_deletions (user_id, email, display_name, joined_at, source, deleted_by,
+         membership_status, plan, lifetime_paid_cents, watch_seconds)
+       SELECT u.id, u.email, u.display_name, u.created_at, $2, $3,
+         ls.status, ls.plan,
+         COALESCE((SELECT SUM(amount_cents) FROM payments p WHERE p.user_id = u.id), 0),
+         COALESCE((SELECT SUM(last_position_seconds) FROM playback_history ph WHERE ph.user_id = u.id), 0)
+       FROM users u
+       LEFT JOIN LATERAL (
+         SELECT status, plan FROM subscriptions s WHERE s.user_id = u.id AND s.stripe_subscription_id IS NOT NULL
+         ORDER BY (s.status IN ('active', 'trialing', 'past_due')) DESC, s.updated_at DESC LIMIT 1
+       ) ls ON TRUE
+       WHERE u.id = $1`,
+      [userId, source, deletedBy ?? null]
+    );
+  } catch (err) {
+    console.error("[account-deletion] couldn't record deletion:", err);
+  }
+}
 
 // ─── Stripe Webhook ─────────────────────────────────────────────────────────
 
@@ -1166,6 +1218,8 @@ app.delete("/api/users/delete-account", clerkAuth, async (c) => {
     }
   }
 
+  await recordAccountDeletion(user.id, "self");
+
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
@@ -1763,6 +1817,7 @@ app.put("/api/admin/subscribers/:id/subscription", clerkAuth, adminAuth, async (
 
 app.delete("/api/admin/subscribers/:id", clerkAuth, adminAuth, async (c) => {
   const id = Number(c.req.param("id"));
+  await recordAccountDeletion(id, "admin", c.get("user").email);
   await query("DELETE FROM users WHERE id = $1", [id]);
   return c.json({ success: true });
 });
@@ -1788,6 +1843,8 @@ app.get("/api/admin/abandoned-signups", clerkAuth, adminAuth, async (c) => {
 app.delete("/api/admin/users/:id", clerkAuth, adminAuth, async (c) => {
   const id = Number(c.req.param("id"));
   const user = await query("SELECT clerk_user_id FROM users WHERE id = $1", [id]);
+  await recordAccountDeletion(id, "admin", c.get("user").email);
+  // Remove the row first so the resulting Clerk user.deleted webhook finds nothing to log twice.
   await query("DELETE FROM users WHERE id = $1", [id]);
   if (user.rows[0]?.clerk_user_id) {
     try {

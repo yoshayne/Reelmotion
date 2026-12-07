@@ -22,6 +22,7 @@ interface Period {
   payingCustomers: number;
   cancelRequests: number;
   churned: number;
+  deletions: number;
   watchHours: number;
   viewers: number;
   activeViewers: number;
@@ -354,6 +355,9 @@ export default function AdminDashboard() {
               <KPICard to={detail("watch")} label="Watch time" value={`${cur.watchHours.toLocaleString()} h`}
                 sub={`${cur.viewers} viewer${cur.viewers === 1 ? "" : "s"}${rates.avgWatchMinutesPerViewer !== null ? ` · ${rates.avgWatchMinutesPerViewer} min each` : ""}`}
                 extra={<Delta now={cur.watchHours} before={prev.watchHours} />} icon={Clock} color="blue" />
+              <KPICard to={detail("deletions")} label="Account deletions" value={String(cur.deletions)}
+                sub="Accounts removed by members or admins"
+                extra={<Delta now={cur.deletions} before={prev.deletions} invert />} icon={UserX} color="red" />
               <KPICard to={detail("revenue")} label="Revenue per customer" value={rates.arpu !== null ? money(rates.arpu) : "—"}
                 sub="Revenue ÷ paying customers in this period" icon={Percent} color="green" />
               <KPICard to={detail("watch")} label="All-time watch time" value={`${s.estAllTimeWatchHours.toLocaleString()} h`}

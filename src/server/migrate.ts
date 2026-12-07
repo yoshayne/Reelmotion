@@ -157,6 +157,25 @@ export async function runMigrations() {
   `);
   await query(`CREATE INDEX IF NOT EXISTS watch_daily_day_idx ON watch_daily (day)`);
 
+  // Accounts are hard-deleted, so keep a record of who left and when.
+  await query(`
+    CREATE TABLE IF NOT EXISTS account_deletions (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER,
+      email TEXT,
+      display_name TEXT,
+      joined_at TIMESTAMPTZ,
+      deleted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      source TEXT NOT NULL,
+      deleted_by TEXT,
+      membership_status TEXT,
+      plan TEXT,
+      lifetime_paid_cents INTEGER NOT NULL DEFAULT 0,
+      watch_seconds REAL NOT NULL DEFAULT 0
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS account_deletions_deleted_at_idx ON account_deletions (deleted_at)`);
+
   // Email Station: per-user marketing opt-out and a record of who received each campaign.
   await query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS email_opt_out BOOLEAN NOT NULL DEFAULT false`);
   await query(`

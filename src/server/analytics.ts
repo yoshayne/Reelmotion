@@ -71,6 +71,7 @@ export async function overview(days: number) {
       (SELECT COUNT(DISTINCT COALESCE(user_id::text, customer_email))::int FROM payments WHERE paid_at >= $1 AND paid_at < $2) AS paying_customers,
       (SELECT COUNT(*)::int FROM subscriptions WHERE canceled_at >= $1 AND canceled_at < $2) AS cancel_requests,
       (SELECT COUNT(*)::int FROM subscriptions WHERE ended_at >= $1 AND ended_at < $2) AS churned,
+      (SELECT COUNT(*)::int FROM account_deletions WHERE deleted_at >= $1 AND deleted_at < $2) AS deletions,
       (SELECT COALESCE(SUM(seconds), 0) FROM watch_daily WHERE day >= $1::date AND day < $2::date) AS watch_seconds,
       (SELECT COUNT(DISTINCT user_id)::int FROM watch_daily WHERE day >= $1::date AND day < $2::date) AS viewers,
       (SELECT COUNT(DISTINCT user_id)::int FROM playback_history WHERE last_watched_at >= $1 AND last_watched_at < $2) AS active_viewers`;
@@ -104,6 +105,7 @@ export async function overview(days: number) {
     payingCustomers: num(r.paying_customers),
     cancelRequests: num(r.cancel_requests),
     churned: num(r.churned),
+    deletions: num(r.deletions),
     watchHours: round(num(r.watch_seconds) / 3600, 1),
     viewers: num(r.viewers),
     activeViewers: num(r.active_viewers),
@@ -200,7 +202,7 @@ function since(days: number | null, column: string): string {
 }
 
 export const DETAIL_METRICS = [
-  "signups", "paying", "trials", "cancellations", "past-due", "revenue", "conversions", "watch",
+  "signups", "paying", "trials", "cancellations", "past-due", "revenue", "conversions", "watch", "deletions",
 ] as const;
 export type DetailMetric = (typeof DETAIL_METRICS)[number];
 
@@ -323,6 +325,36 @@ export async function details(metric: DetailMetric, days: number | null): Promis
           title: `${rows.rows.length} payments`,
           columns: [{ key: "email", label: "Email" }, { key: "name", label: "Name" }, { key: "kind", label: "Type" },
             { key: "amount", label: "Amount", type: "money" }, { key: "paid_at", label: "Paid", type: "date" }],
+          rows: rows.rows,
+        }],
+      };
+    }
+    case "deletions": {
+      const rows = await query(`
+        SELECT email, display_name AS name, deleted_at, joined_at,
+          CASE source WHEN 'self' THEN 'Member, in the app' WHEN 'clerk' THEN 'Member, via account settings'
+            ELSE 'Admin' || COALESCE(' (' || deleted_by || ')', '') END AS deleted_by,
+          CASE
+            WHEN membership_status IN ('active', 'past_due') THEN 'Paying'
+            WHEN membership_status = 'trialing' THEN 'Free trial'
+            WHEN membership_status IS NOT NULL THEN 'Former member'
+            ELSE 'Free account'
+          END AS was,
+          plan, lifetime_paid_cents / 100.0 AS lifetime_paid, watch_seconds / 3600.0 AS watch_hours
+        FROM account_deletions
+        WHERE ${since(days, "deleted_at")}
+        ORDER BY deleted_at DESC`);
+      return {
+        title: "Account deletions",
+        description: "Accounts deleted in this period, what they were at the time, and who deleted them. Recording started December 7, 2026.",
+        tables: [{
+          title: `${rows.rows.length} deleted`,
+          columns: [{ key: "email", label: "Email" }, { key: "name", label: "Name" },
+            { key: "deleted_at", label: "Deleted", type: "date" }, { key: "deleted_by", label: "Deleted by" },
+            { key: "was", label: "Was" }, { key: "plan", label: "Plan" },
+            { key: "joined_at", label: "Joined", type: "date" },
+            { key: "lifetime_paid", label: "Paid to date", type: "money" },
+            { key: "watch_hours", label: "Watch time", type: "hours" }],
           rows: rows.rows,
         }],
       };
