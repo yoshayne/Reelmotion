@@ -1113,22 +1113,8 @@ app.get("/api/brand-assets/public", async (c) => {
   return c.json(assets);
 });
 
-// Redirect to the brand logo — used as og:image so social crawlers pick up the logo
-app.get("/api/og-image", async (c) => {
-  try {
-    const result = await query(
-      `SELECT file_key FROM brand_assets WHERE name ILIKE '%logo%' OR name ILIKE '%reelmotion%' ORDER BY created_at ASC LIMIT 1`
-    );
-    if (result.rows[0]) {
-      return c.redirect(`/api/images/${result.rows[0].file_key}`, 302);
-    }
-    // Fallback: first file in brand/ storage folder
-    const files = await listFiles("brand/");
-    const logo = files.find(f => f.name && /logo|reelmotion/i.test(f.name)) || files[0];
-    if (logo) return c.redirect(`/api/images/${logo.key}`, 302);
-  } catch {}
-  return c.notFound();
-});
+// Old share-image address, kept for links already shared; the image now ships as a static file.
+app.get("/api/og-image", (c) => c.redirect("/og-image.jpg", 301));
 
 app.post("/api/contest", async (c) => {
   const body = await c.req.json<{
@@ -3096,7 +3082,7 @@ app.get("/watch/:id", async (c) => {
     const v = result.rows[0] as any;
     const image = v.hero_image_url || v.carousel_image_url || v.thumbnail_url ||
       (v.mux_playback_id ? muxThumbnail(v.mux_playback_id) : null) ||
-      `${APP_URL}/api/og-image`;
+      `${APP_URL}/og-image.jpg`;
     const title = v.series_title ? `${v.title} — ${v.series_title}` : v.title;
     const slug = v.slug || id;
     return c.html(await injectOG(await getSpaHtml(), {
@@ -3126,7 +3112,7 @@ app.get("/movie-info/:id", async (c) => {
     const v = result.rows[0] as any;
     const image = v.hero_image_url || v.carousel_image_url || v.thumbnail_url ||
       (v.mux_playback_id ? muxThumbnail(v.mux_playback_id) : null) ||
-      `${APP_URL}/api/og-image`;
+      `${APP_URL}/og-image.jpg`;
     const title = v.series_title ? `${v.title} — ${v.series_title}` : v.title;
     const slug = v.slug || id;
     const watchUrl = `${APP_URL}/watch/${slug}`;
@@ -3157,7 +3143,7 @@ for (const prefix of ["/series", "/series-info"]) {
       );
       if (!result.rows.length) return c.html(await getSpaHtml());
       const s = result.rows[0] as any;
-      const image = s.cover_image_url || s.carousel_image_url || `${APP_URL}/api/og-image`;
+      const image = s.cover_image_url || s.carousel_image_url || `${APP_URL}/og-image.jpg`;
       const slug = s.slug || id;
       const ogUrl = `${APP_URL}${prefix}/${slug}`;
       // series-info is the public share target — serve a preview page
