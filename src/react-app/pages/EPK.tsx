@@ -64,7 +64,7 @@ export default function EPKPage() {
           <div className="grid sm:grid-cols-2 gap-4 text-sm text-gray-400">
             <div>
               <p className="text-white font-medium mb-1">General Inquiries</p>
-              <a href="mailto: team@reelmotionapp.com" className="text-red-500 hover:text-red-400 flex items-center gap-1">
+              <a href="mailto:team@reelmotionapp.com" className="text-red-500 hover:text-red-400 flex items-center gap-1">
                 team@reelmotionapp.com <ExternalLink className="w-3 h-3" />
               </a>
             </div>
