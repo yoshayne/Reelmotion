@@ -3,6 +3,7 @@ import { Link, useNavigate } from "react-router";
 import { useAdminRole } from "@/react-app/hooks/useAdminRole";
 import { apiFetch } from "@/react-app/utils/api";
 import RoyaltyCatalog from "@/react-app/pages/admin/RoyaltyCatalog";
+import RoyaltyPeriod from "@/react-app/pages/admin/RoyaltyPeriod";
 import {
   ChevronLeft, Plus, Pencil, Trash2, DollarSign, Clock,
   CheckCircle, AlertCircle, Play, X, ChevronDown, ChevronUp,
@@ -73,7 +74,7 @@ interface Overview {
 interface VideoOption { id: number; title: string; content_type: string; }
 interface SeriesOption { id: number; title: string; }
 
-type Tab = "overview" | "rights" | "statements";
+type Tab = "overview" | "close" | "rights" | "statements";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -115,12 +116,7 @@ export default function AdminRoyalties() {
   const [holderModal, setHolderModal] = useState<Partial<RightsHolder> | null>(null);
   const [rightsModal, setRightsModal] = useState(false);
   const [assignMode, setAssignMode] = useState<"video" | "series">("series");
-  const [rightsForm, setRightsForm] = useState({ target_id: "", rights_holder_id: "", royalty_percent: "50" });
-  const [calculating, setCalculating] = useState(false);
-  const [calcPeriod, setCalcPeriod] = useState(() => {
-    const n = new Date();
-    return `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}`;
-  });
+  const [rightsForm, setRightsForm] = useState({ target_id: "", rights_holder_id: "", royalty_percent: "60" });
   const [expandedHolder, setExpandedHolder] = useState<number | null>(null);
 
   useEffect(() => {
@@ -219,24 +215,6 @@ export default function AdminRoyalties() {
     loadAll();
   }
 
-  // ── Calculate ──
-  async function calculate() {
-    setCalculating(true);
-    const res = await apiFetch("/api/admin/royalties/calculate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ period: calcPeriod }),
-    });
-    setCalculating(false);
-    if (res.ok) {
-      setSelectedPeriod(calcPeriod);
-      setTab("statements");
-      loadAll();
-    } else {
-      const err = await res.json() as { error: string };
-      alert(err.error ?? "Failed to calculate");
-    }
-  }
 
   // ── Pay ──
   async function payStatement(id: number) {
@@ -268,6 +246,7 @@ export default function AdminRoyalties() {
 
   const TABS: { key: Tab; label: string }[] = [
     { key: "overview", label: "Revenue Overview" },
+    { key: "close", label: "Monthly Close" },
     { key: "rights", label: "Rights & Holders" },
     { key: "statements", label: "Statements" },
   ];
@@ -331,36 +310,15 @@ export default function AdminRoyalties() {
                   ))}
                 </div>
 
-                {/* Calculate new period */}
-                <div className="bg-gray-900/50 border border-gray-800 rounded-xl p-5">
-                  <h2 className="font-bold mb-1">Generate Statements</h2>
-                  <p className="text-xs text-gray-500 mb-4">
-                    Calculates royalties for each rights holder based on their content's
-                    share of total watch hours for the selected month.
-                  </p>
-                  <div className="flex items-center gap-3 flex-wrap">
-                    <input
-                      type="month"
-                      value={calcPeriod}
-                      onChange={e => setCalcPeriod(e.target.value)}
-                      className="bg-gray-800 border border-gray-700 text-white rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-red-600"
-                    />
-                    <button
-                      onClick={calculate}
-                      disabled={calculating}
-                      className="px-4 py-2 bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg text-sm font-medium transition-colors"
-                    >
-                      {calculating ? "Calculating…" : "Calculate & Generate"}
-                    </button>
-                  </div>
-                </div>
-
                 <RoyaltyCatalog
                   holders={holders.map(h => ({ id: h.id, name: h.name }))}
                   onHoldersChanged={refreshRights}
                 />
               </div>
             )}
+
+            {/* ── MONTHLY CLOSE TAB ── */}
+            {tab === "close" && <RoyaltyPeriod onFinalized={() => loadAll()} />}
 
             {/* ── RIGHTS & HOLDERS TAB ── */}
             {tab === "rights" && (

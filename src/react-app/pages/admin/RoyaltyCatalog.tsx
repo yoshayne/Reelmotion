@@ -22,6 +22,85 @@ interface CatalogVideo {
   revenue: number;
   rights: CatalogRight[];
   assigned_percent: number;
+  compensation_type: string | null;
+  effective_compensation_type: string;
+  agreement_signed_at: string | null;
+  eligible: boolean;
+  ineligible_reason: string | null;
+}
+
+const COMPENSATION_LABELS: Record<string, string> = {
+  filmmaker_watch_hour_share: "Filmmaker revenue share",
+  distributor_license_fee: "Distributor license fee",
+  distributor_revenue_share: "Distributor revenue share",
+  reelmotion_owned_or_controlled: "ReelMotion owned",
+  not_eligible_for_creator_pool: "Not in creator pool",
+};
+
+// Sets compensation type and agreement for one video or every episode of a series.
+function AgreementForm({
+  target, initial, onSaved, onCancel,
+}: {
+  target: { kind: "video" | "series"; id: number };
+  initial: { compensation_type: string | null; agreement_signed_at: string | null };
+  onSaved: () => void;
+  onCancel: () => void;
+}) {
+  const [type, setType] = useState(initial.compensation_type ?? "auto");
+  const [signed, setSigned] = useState(initial.agreement_signed_at ?? "");
+  const [reference, setReference] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await apiFetch(`/api/admin/${target.kind === "video" ? "videos" : "series"}/${target.id}/compensation`, {
+        method: "PUT",
+        body: JSON.stringify({
+          compensation_type: type === "auto" ? null : type,
+          agreement_signed_at: signed || null,
+          agreement_reference: reference || null,
+        }),
+      });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(data.error ?? "Couldn't save the agreement.");
+      }
+      onSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Couldn't save the agreement.");
+      setSaving(false);
+    }
+  };
+
+  return (
+    <form onSubmit={save} className="mt-3 p-3 rounded-lg bg-gray-950 border border-gray-800 flex flex-col gap-2">
+      <p className="text-xs text-gray-400">
+        {target.kind === "series" ? "Agreement for every episode in this series" : "Agreement for this title"}. Only filmmaker revenue-share titles with a signed date share revenue.
+      </p>
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+        <select value={type} onChange={(e) => setType(e.target.value)} aria-label="Compensation type"
+          className="bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-red-600">
+          <option value="auto">Automatic (revenue share if someone is attached)</option>
+          {Object.entries(COMPENSATION_LABELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+        </select>
+        <input type="date" value={signed} onChange={(e) => setSigned(e.target.value)} aria-label="Agreement signed on"
+          className="bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-red-600" />
+        <input value={reference} onChange={(e) => setReference(e.target.value)} placeholder="Agreement reference (optional)"
+          className="bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-red-600" />
+      </div>
+      {error && <p className="text-xs text-red-400">{error}</p>}
+      <div className="flex gap-2">
+        <button type="submit" disabled={saving} className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-sm font-bold disabled:opacity-50">
+          {saving ? "Saving…" : "Save agreement"}
+        </button>
+        <button type="button" onClick={onCancel} className="px-3 py-1.5 rounded-lg border border-gray-700 text-sm">Cancel</button>
+      </div>
+    </form>
+  );
 }
 
 interface CatalogSeries {
@@ -32,6 +111,7 @@ interface CatalogSeries {
   share_percent: number;
   revenue: number;
   unassigned_episodes: number;
+  ineligible_episodes: number;
   episodes: CatalogVideo[];
 }
 
@@ -76,7 +156,7 @@ function AttachForm({
   const [newName, setNewName] = useState("");
   const [newEmail, setNewEmail] = useState("");
   const remaining = target.kind === "video" ? Math.max(0, 100 - target.assigned) : 100;
-  const [percent, setPercent] = useState(String(Math.min(50, remaining) || 50));
+  const [percent, setPercent] = useState(String(Math.min(60, remaining) || 60));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -176,6 +256,7 @@ function VideoRow({
   nested?: boolean;
 }) {
   const [attaching, setAttaching] = useState(false);
+  const [editingAgreement, setEditingAgreement] = useState(false);
   const [removing, setRemoving] = useState<number | null>(null);
 
   const remove = async (rightId: number) => {
@@ -196,6 +277,11 @@ function VideoRow({
             <span className="text-gray-500">{episodeLabel(video)}</span>
             {video.title}
             {!video.is_published && <span className="ml-2 text-[10px] uppercase tracking-wider text-gray-500 border border-gray-700 rounded px-1.5 py-0.5">Unpublished</span>}
+          </p>
+          <p className={`text-xs mt-0.5 ${video.eligible ? "text-emerald-400" : "text-gray-500"}`}>
+            {video.eligible
+              ? `In the filmmaker pool · agreement signed ${video.agreement_signed_at}`
+              : `${COMPENSATION_LABELS[video.effective_compensation_type] ?? "Not in pool"} · ${video.ineligible_reason}`}
           </p>
           <div className="flex items-center gap-2 mt-1.5">
             <div className="flex-1 max-w-[12rem] h-1.5 bg-gray-800 rounded-full overflow-hidden">
@@ -227,6 +313,11 @@ function VideoRow({
             <Plus className="w-3 h-3" /> Attach person
           </button>
         )}
+        {!editingAgreement && (
+          <button onClick={() => setEditingAgreement(true)} className="text-xs text-gray-400 hover:text-white">
+            Agreement
+          </button>
+        )}
       </div>
 
       {attaching && (
@@ -235,6 +326,14 @@ function VideoRow({
           target={{ kind: "video", id: video.id, assigned: video.assigned_percent }}
           onSaved={() => { setAttaching(false); onChanged(); }}
           onCancel={() => setAttaching(false)}
+        />
+      )}
+      {editingAgreement && (
+        <AgreementForm
+          target={{ kind: "video", id: video.id }}
+          initial={{ compensation_type: video.compensation_type, agreement_signed_at: video.agreement_signed_at }}
+          onSaved={() => { setEditingAgreement(false); onChanged(); }}
+          onCancel={() => setEditingAgreement(false)}
         />
       )}
     </div>
@@ -251,6 +350,7 @@ function SeriesRow({
 }) {
   const [open, setOpen] = useState(false);
   const [attaching, setAttaching] = useState(false);
+  const [editingAgreement, setEditingAgreement] = useState(false);
   const isOpen = open || forceOpen;
   const people = [...new Set(series.episodes.flatMap((e) => e.rights.map((r) => r.name)))];
 
@@ -271,16 +371,36 @@ function SeriesRow({
           {series.unassigned_episodes > 0 && (
             <p className="text-xs text-yellow-400 mt-0.5">{series.unassigned_episodes} episode{series.unassigned_episodes === 1 ? "" : "s"} with no one attached</p>
           )}
+          {series.ineligible_episodes > 0 && (
+            <p className="text-xs text-gray-500 mt-0.5">{series.ineligible_episodes} episode{series.ineligible_episodes === 1 ? "" : "s"} not in the filmmaker pool</p>
+          )}
         </div>
         <p className="font-black text-emerald-400 whitespace-nowrap">{currency(series.revenue)}</p>
       </button>
 
       {isOpen && (
         <div className="px-4 pb-4">
+          {editingAgreement && (
+            <div className="mb-3">
+              <AgreementForm
+                target={{ kind: "series", id: series.id }}
+                initial={{ compensation_type: series.episodes[0]?.compensation_type ?? null, agreement_signed_at: series.episodes[0]?.agreement_signed_at ?? null }}
+                onSaved={() => { setEditingAgreement(false); onChanged(); }}
+                onCancel={() => setEditingAgreement(false)}
+              />
+            </div>
+          )}
           {!attaching ? (
-            <button onClick={() => setAttaching(true)} className="inline-flex items-center gap-1 text-xs text-red-400 hover:text-red-300 mb-2">
-              <Plus className="w-3 h-3" /> Attach person to all episodes
-            </button>
+            <div className="flex flex-wrap gap-3 mb-2">
+              <button onClick={() => setAttaching(true)} className="inline-flex items-center gap-1 text-xs text-red-400 hover:text-red-300">
+                <Plus className="w-3 h-3" /> Attach person to all episodes
+              </button>
+              {!editingAgreement && (
+                <button onClick={() => setEditingAgreement(true)} className="text-xs text-gray-400 hover:text-white">
+                  Agreement for all episodes
+                </button>
+              )}
+            </div>
           ) : (
             <div className="mb-3">
               <AttachForm
@@ -351,7 +471,7 @@ export default function RoyaltyCatalog({ holders, onHoldersChanged }: { holders:
         <div>
           <h2 className="font-bold">Revenue by title</h2>
           <p className="text-xs text-gray-500 mt-0.5 max-w-xl">
-            Revenue collected in the period, split across every video by its share of watch time. Attach the people who get paid on each video.
+            Net revenue for the period (after tax, Stripe fees and refunds), split across titles in the filmmaker pool by qualified watch time. Attach the people who get paid and record each title's agreement.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -377,8 +497,8 @@ export default function RoyaltyCatalog({ holders, onHoldersChanged }: { holders:
       {data && (
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
           {[
-            { label: "Revenue collected", value: currency(data.revenuePool) },
-            { label: "Watch time", value: hours(data.totalWatchHours), note: data.watchSource === "estimated" ? "Estimated from saved positions" : undefined },
+            { label: "Net revenue to share", value: currency(data.revenuePool) },
+            { label: "Qualified watch time in pool", value: hours(data.totalWatchHours), note: data.watchSource === "estimated" ? "Partly estimated (before session tracking)" : undefined },
             { label: "Owed to rights holders", value: currency(data.totalPayouts) },
             { label: "Videos with no one attached", value: String(data.unassignedVideos) },
           ].map((k) => (

@@ -60,7 +60,7 @@ import { stripe, createCheckoutSession, createPortalSession, TRIAL_DAYS, TRIAL_P
 import { subscriptionGrantsAccess, userHasAccess, getOptionalUser, HAD_SERVICE_SQL } from "./access.js";
 import { listCampaigns, sendTestCampaign, sendCampaign, verifyUnsubscribeToken } from "./campaigns.js";
 import { overview, details, parseRange, DETAIL_METRICS, type DetailMetric } from "./analytics.js";
-import { computeCatalog, parsePeriod } from "./royalties.js";
+import { computeCatalog, computePeriod, parsePeriod, periodCalculation, isMonth, monthHasEnded, COMPENSATION_TYPES } from "./royalties.js";
 import { recordQualifiedViewing } from "./viewing.js";
 import { enrichPayments, invoiceTaxCents, syncRecentRefunds, syncRefundsForCharge } from "./ledger.js";
 import { isReelmotionEvent, isReelmotionInvoice, isReelmotionSubscription } from "./stripeScope.js";
@@ -2414,46 +2414,120 @@ app.get("/api/admin/royalties/catalog", clerkAuth, adminAuth, async (c) => {
 });
 
 // Generate royalty statements for current period
-app.post("/api/admin/royalties/calculate", clerkAuth, adminAuth, async (c) => {
-  const body = await c.req.json<{ period?: string }>().catch(() => ({}));
-  const now = new Date();
-  const period = (body as { period?: string }).period ??
-    `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+// ── Monthly close (revenue-share specification) ──
 
-  // Check if statements already exist for this period
-  const existing = await query(
-    "SELECT COUNT(*) AS count FROM royalty_statements WHERE period=$1", [period]
-  );
-  if (Number((existing.rows[0] as { count: string }).count) > 0) {
-    return c.json({ error: `Statements for ${period} already exist` }, 409);
-  }
-
-  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(period)) return c.json({ error: "Period must look like 2026-12" }, 400);
-
-  // Same numbers as the catalog view: the month's collected revenue split by watch share.
-  const catalog = await computeCatalog(period);
-  const assigned = catalog.allVideos.filter((v) => v.rights.length > 0);
-  if (assigned.length === 0) return c.json({ error: "No videos have a rights holder attached yet" }, 400);
-  if (catalog.revenuePool === 0) return c.json({ error: `No revenue was collected in ${period}` }, 400);
-  if (catalog.totalWatchHours === 0) return c.json({ error: `No watch time was recorded in ${period}` }, 400);
-
-  const inserted: unknown[] = [];
-  for (const v of assigned) {
-    for (const r of v.rights) {
-      const stmt = await query(
-        `INSERT INTO royalty_statements
-         (period, rights_holder_id, video_id, video_title, watch_hours, watch_share_percent,
-          revenue_pool, gross_amount, royalty_percent, net_amount, status)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'pending') RETURNING *`,
-        [period, r.rights_holder_id, v.id, v.title, v.watch_hours, v.share_percent,
-         catalog.revenuePool, v.revenue, r.royalty_percent, r.payout]
-      );
-      inserted.push(stmt.rows[0]);
-    }
-  }
-
-  return c.json({ period, generated: inserted.length, statements: inserted });
+// The month's calculation: the finalized snapshot if closed, otherwise live.
+app.get("/api/admin/royalties/periods/:period/calculation", clerkAuth, adminAuth, async (c) => {
+  const period = c.req.param("period");
+  if (!isMonth(period)) return c.json({ error: "Period must look like 2026-12" }, 400);
+  return c.json(await periodCalculation(period));
 });
+
+app.post("/api/admin/royalties/periods/:period/finalize", clerkAuth, requireAdmin, async (c) => {
+  const period = c.req.param("period");
+  if (!isMonth(period)) return c.json({ error: "Period must look like 2026-12" }, 400);
+  if (!monthHasEnded(period)) return c.json({ error: "A month can only be finalized after it ends." }, 400);
+  const body = await c.req.json<{ acknowledgeIssues?: boolean }>().catch(() => ({} as { acknowledgeIssues?: boolean }));
+  const actor = c.get("user").email;
+
+  const existing = await query<{ status: string }>("SELECT status FROM revenue_periods WHERE period = $1", [period]);
+  if (existing.rows[0]?.status === "finalized") return c.json({ error: `${period} is already finalized.` }, 409);
+  const paid = await query("SELECT 1 FROM royalty_statements WHERE period = $1 AND status = 'paid' LIMIT 1", [period]);
+  if (paid.rows.length) return c.json({ error: `${period} already has paid statements; corrections belong in the next month.` }, 409);
+
+  const calc = await computePeriod(period);
+  const blocking = calc.issues.filter((i) => i.level === "blocking");
+  if (blocking.length && !body.acknowledgeIssues) {
+    return c.json({ error: "This month has issues that need review.", issues: blocking }, 422);
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("DELETE FROM royalty_statements WHERE period = $1 AND status = 'pending'", [period]);
+    let statements = 0;
+    for (const t of calc.titles) {
+      if (!t.eligible || t.attributed_cents <= 0) continue;
+      for (const r of t.rights) {
+        await client.query(
+          `INSERT INTO royalty_statements
+           (period, rights_holder_id, video_id, video_title, watch_hours, watch_share_percent,
+            revenue_pool, gross_amount, royalty_percent, net_amount, status)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'pending')`,
+          [period, r.rights_holder_id, t.id, t.title,
+            Math.round((t.qualified_seconds / 3600) * 10000) / 10000,
+            Math.round(t.share * 100000) / 1000,
+            calc.waterfall.netCents / 100, t.attributed_cents / 100, r.royalty_percent, r.payout_cents / 100]
+        );
+        statements++;
+      }
+    }
+    await client.query(
+      `INSERT INTO revenue_periods (period, status, snapshot, finalized_at, finalized_by, updated_at)
+       VALUES ($1, 'finalized', $2, NOW(), $3, NOW())
+       ON CONFLICT (period) DO UPDATE SET status = 'finalized', snapshot = $2, finalized_at = NOW(), finalized_by = $3, updated_at = NOW()`,
+      [period, JSON.stringify(calc), actor]
+    );
+    await client.query(
+      "INSERT INTO revenue_period_events (period, action, actor, details) VALUES ($1, 'finalized', $2, $3)",
+      [period, actor, JSON.stringify({
+        netCents: calc.waterfall.netCents, filmmakerCents: calc.filmmakerCents, statements,
+        acknowledgedIssues: blocking.map((i) => i.message),
+      })]
+    );
+    await client.query("COMMIT");
+    return c.json({ finalized: true, statements });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+});
+
+app.post("/api/admin/royalties/periods/:period/reopen", clerkAuth, requireAdmin, async (c) => {
+  const period = c.req.param("period");
+  if (!isMonth(period)) return c.json({ error: "Period must look like 2026-12" }, 400);
+  const body = await c.req.json<{ reason?: string }>().catch(() => ({} as { reason?: string }));
+  const paid = await query("SELECT 1 FROM royalty_statements WHERE period = $1 AND status = 'paid' LIMIT 1", [period]);
+  if (paid.rows.length) {
+    return c.json({ error: `${period} has paid statements, so it can't be reopened. Record corrections in the next month.` }, 409);
+  }
+  await query("DELETE FROM royalty_statements WHERE period = $1 AND status = 'pending'", [period]);
+  await query(
+    `INSERT INTO revenue_periods (period, status, updated_at) VALUES ($1, 'reopened', NOW())
+     ON CONFLICT (period) DO UPDATE SET status = 'reopened', snapshot = NULL, finalized_at = NULL, finalized_by = NULL, updated_at = NOW()`,
+    [period]
+  );
+  await query(
+    "INSERT INTO revenue_period_events (period, action, actor, details) VALUES ($1, 'reopened', $2, $3)",
+    [period, c.get("user").email, JSON.stringify({ reason: body.reason ?? null })]
+  );
+  return c.json({ reopened: true });
+});
+
+// Compensation type and agreement for one title, or every episode of a series.
+async function setCompensation(c: Context, where: string, id: number) {
+  const body = await c.req.json<{ compensation_type?: string | null; agreement_signed_at?: string | null; agreement_reference?: string | null }>()
+    .catch(() => ({} as Record<string, never>));
+  const type = body.compensation_type ?? null;
+  if (type !== null && !(COMPENSATION_TYPES as readonly string[]).includes(type)) {
+    return c.json({ error: "Unknown compensation type" }, 400);
+  }
+  const signed = body.agreement_signed_at ?? null;
+  if (signed !== null && !/^\d{4}-\d{2}-\d{2}$/.test(signed)) return c.json({ error: "Agreement date must look like 2026-12-01" }, 400);
+  const result = await query(
+    `UPDATE videos SET compensation_type = $2, agreement_signed_at = $3, agreement_reference = $4, updated_at = NOW()
+     WHERE ${where} RETURNING id`,
+    [id, type, signed, body.agreement_reference?.trim() || null]
+  );
+  return c.json({ updated: result.rows.length });
+}
+
+app.put("/api/admin/videos/:id/compensation", clerkAuth, requireAdmin, (c) =>
+  setCompensation(c, "id = $1", Number(c.req.param("id"))));
+app.put("/api/admin/series/:id/compensation", clerkAuth, requireAdmin, (c) =>
+  setCompensation(c, "series_id = $1", Number(c.req.param("id"))));
 
 // List statements
 app.get("/api/admin/royalties/statements", clerkAuth, adminAuth, async (c) => {
@@ -2514,14 +2588,6 @@ app.put("/api/admin/royalties/periods/:period/pay-all", clerkAuth, adminAuth, as
 });
 
 // Delete statements for a period (to recalculate)
-app.delete("/api/admin/royalties/periods/:period", clerkAuth, adminAuth, async (c) => {
-  const period = c.req.param("period");
-  await query(
-    "DELETE FROM royalty_statements WHERE period=$1 AND status='pending'", [period]
-  );
-  return c.json({ success: true });
-});
-
 // ─── Comments ────────────────────────────────────────────────────────────────
 
 // GET /api/videos/:id/comments — public, returns array directly
