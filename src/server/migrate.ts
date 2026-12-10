@@ -868,5 +868,37 @@ export async function runMigrations() {
     )
   `);
 
+  // Licensor bank accounts for manual Relay payouts. Routing and account numbers are AES-256-GCM
+  // encrypted in the app; only the last 4 digits are stored readable. New details need admin verification.
+  await query(`
+    CREATE TABLE IF NOT EXISTS bank_accounts (
+      id SERIAL PRIMARY KEY,
+      licensor_id INTEGER NOT NULL REFERENCES licensors(id) ON DELETE CASCADE,
+      holder_name TEXT NOT NULL,
+      bank_name TEXT NOT NULL,
+      account_type TEXT NOT NULL,
+      routing_enc TEXT NOT NULL,
+      account_enc TEXT NOT NULL,
+      account_last4 TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending_verification',
+      submitted_by TEXT NOT NULL,
+      submitted_ip TEXT,
+      submitted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      verified_by TEXT,
+      verified_at TIMESTAMPTZ,
+      superseded_at TIMESTAMPTZ
+    )
+  `);
+  await query(`
+    CREATE TABLE IF NOT EXISTS bank_access_log (
+      id SERIAL PRIMARY KEY,
+      bank_account_id INTEGER NOT NULL REFERENCES bank_accounts(id) ON DELETE CASCADE,
+      action TEXT NOT NULL,
+      actor TEXT NOT NULL,
+      ip TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+
   console.log("DB migrations complete.");
 }

@@ -105,7 +105,126 @@ function TaxFormCard({ licensorId, companyName, form, onUploaded }: {
   );
 }
 
+interface BankAccount { holder_name: string; bank_name: string; account_type: string; account_last4: string; status: "pending_verification" | "verified"; submitted_at: string }
+
+const emptyBank = { holder_name: "", bank_name: "", account_type: "checking", routing_number: "", account_number: "", account_number_confirm: "" };
+
+// Payout bank account. Numbers are encrypted on ReelMotion's server and never shown back in full.
+function BankDetailsCard({ licensorId, companyName, account, enabled, onSaved }: {
+  licensorId: number; companyName: string; account: BankAccount | undefined; enabled: boolean; onSaved: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [form, setForm] = useState(emptyBank);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+
+  const set = (k: keyof typeof emptyBank) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) =>
+    setForm((f) => ({ ...f, [k]: e.target.value }));
+
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setMessage(null);
+    try {
+      const r = await fetch("/api/portal/bank-account", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...form, licensor_id: licensorId }),
+      });
+      const b = (await r.json()) as { error?: string };
+      if (!r.ok) throw new Error(b.error ?? "Couldn't save your bank details.");
+      setForm(emptyBank);
+      setOpen(false);
+      setMessage("Saved. ReelMotion will confirm these details with you before sending a payment.");
+      onSaved();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "Couldn't save your bank details.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const field = "w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-red-600";
+  return (
+    <div className="rounded-xl border border-gray-800 bg-gray-900/40 p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="font-bold">Bank details{companyName ? ` · ${companyName}` : ""}</h2>
+          <p className="text-xs text-gray-500">Where ReelMotion sends your payments by bank transfer (US accounts).</p>
+        </div>
+        {account ? (
+          <span className={`text-xs px-2.5 py-1 rounded-full font-bold ${account.status === "verified" ? "bg-emerald-600/20 text-emerald-400" : "bg-blue-600/20 text-blue-300"}`}>
+            {account.status === "verified" ? "Verified" : "Waiting for ReelMotion to verify"}
+          </span>
+        ) : (
+          <span className="text-xs px-2.5 py-1 rounded-full font-bold bg-yellow-600/20 text-yellow-300">Not added</span>
+        )}
+      </div>
+      {account && (
+        <p className="text-sm text-gray-300">
+          {account.bank_name} · {account.account_type} ending in {account.account_last4}
+          <span className="block text-xs text-gray-500">{account.holder_name} · added {new Date(account.submitted_at).toLocaleDateString()}</span>
+        </p>
+      )}
+
+      {!enabled ? (
+        <p className="text-sm text-gray-400">Bank details can't be added yet. ReelMotion will email you when they can.</p>
+      ) : open ? (
+        <form onSubmit={save} className="space-y-3" autoComplete="off">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="text-sm space-y-1">
+              <span className="text-gray-400">Account holder name</span>
+              <input required value={form.holder_name} onChange={set("holder_name")} autoComplete="off" className={field} />
+            </label>
+            <label className="text-sm space-y-1">
+              <span className="text-gray-400">Bank name</span>
+              <input required value={form.bank_name} onChange={set("bank_name")} autoComplete="off" className={field} />
+            </label>
+            <label className="text-sm space-y-1">
+              <span className="text-gray-400">Account type</span>
+              <select value={form.account_type} onChange={set("account_type")} className={field}>
+                <option value="checking">Checking</option>
+                <option value="savings">Savings</option>
+              </select>
+            </label>
+            <label className="text-sm space-y-1">
+              <span className="text-gray-400">Routing number (9 digits)</span>
+              <input required inputMode="numeric" autoComplete="off" maxLength={11} value={form.routing_number} onChange={set("routing_number")} className={field} />
+            </label>
+            <label className="text-sm space-y-1">
+              <span className="text-gray-400">Account number</span>
+              <input required inputMode="numeric" autoComplete="off" maxLength={20} value={form.account_number} onChange={set("account_number")} className={field} />
+            </label>
+            <label className="text-sm space-y-1">
+              <span className="text-gray-400">Confirm account number</span>
+              <input required inputMode="numeric" autoComplete="off" maxLength={20} value={form.account_number_confirm}
+                onChange={set("account_number_confirm")} onPaste={(e) => e.preventDefault()} className={field} />
+            </label>
+          </div>
+          <p className="text-xs text-gray-500">
+            Your numbers are encrypted before they're stored and are never shown in full again. For your protection, ReelMotion
+            confirms new bank details with you before sending a payment, and emails you whenever they change.
+          </p>
+          <div className="flex gap-2">
+            <button type="submit" disabled={busy} className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-sm font-bold disabled:opacity-50">
+              {busy ? "Saving…" : "Save bank details"}
+            </button>
+            <button type="button" onClick={() => { setOpen(false); setForm(emptyBank); }} className="px-4 py-2 rounded-lg border border-gray-700 text-sm">Cancel</button>
+          </div>
+        </form>
+      ) : (
+        <button onClick={() => setOpen(true)} className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-sm font-bold">
+          {account ? "Change bank account" : "Add bank account"}
+        </button>
+      )}
+      {message && <p className="text-sm text-gray-300">{message}</p>}
+    </div>
+  );
+}
+
 interface Me {
+  bankDetailsEnabled: boolean;
+  bankAccounts: Record<string, BankAccount>;
   taxForms: Record<string, TaxForm>;
   email: string;
   payouts: Payout[];
@@ -322,8 +441,12 @@ export default function LicensorPortal() {
 
       <div className="space-y-3 mb-3">
         {me.licensors.map((l) => (
-          <TaxFormCard key={l.id} licensorId={l.id} companyName={me.licensors.length > 1 ? l.company_name : ""}
-            form={me.taxForms[String(l.id)]} onUploaded={load} />
+          <div key={l.id} className="space-y-3">
+            <BankDetailsCard licensorId={l.id} companyName={me.licensors.length > 1 ? l.company_name : ""}
+              account={me.bankAccounts[String(l.id)]} enabled={me.bankDetailsEnabled} onSaved={load} />
+            <TaxFormCard licensorId={l.id} companyName={me.licensors.length > 1 ? l.company_name : ""}
+              form={me.taxForms[String(l.id)]} onUploaded={load} />
+          </div>
         ))}
       </div>
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { apiFetch } from "@/react-app/utils/api";
+import RevealBankDetails from "@/react-app/components/RevealBankDetails";
 
 interface Payee {
   licensor_id: number; company_name: string; contact_email: string; payment_method: string;
@@ -8,6 +9,7 @@ interface Payee {
 interface BatchPayout {
   id: number; licensor_id: number; company_name: string; contact_email: string; amount_cents: number; periods: string[];
   status: "pending_review" | "paid" | "failed"; reference: string | null; failure_reason: string | null; paid_at: string | null; paid_by: string | null;
+  bank_account_id: number | null; bank_label: string | null; bank_verified: boolean | null;
 }
 interface Batch {
   id: number; status: "pending_review" | "processing" | "complete"; total_cents: number;
@@ -54,6 +56,11 @@ function PayoutRow({ p, onChanged }: { p: BatchPayout; onChanged: () => void }) 
         <span className="flex-1 min-w-[12rem]">
           <span className="font-medium">{p.company_name}</span>
           <span className="block text-xs text-gray-500">{p.contact_email} · {p.periods.join(", ")}</span>
+          {p.status === "pending_review" && (
+            <span className={`block text-xs ${p.bank_verified ? "text-gray-400" : "text-yellow-300"}`}>
+              {p.bank_label ? `${p.bank_label}${p.bank_verified ? " (verified)" : " (not verified — don't pay yet)"}` : "No bank details on file"}
+            </span>
+          )}
         </span>
         <span className="font-bold">{money(p.amount_cents)}</span>
         {p.status === "paid" && <span className="text-xs text-emerald-400">Paid {day(p.paid_at)} · ref {p.reference}</span>}
@@ -68,6 +75,7 @@ function PayoutRow({ p, onChanged }: { p: BatchPayout; onChanged: () => void }) 
           <button onClick={() => setMode("failed")} className="text-xs text-gray-500 hover:text-red-300">Undo (mark failed)</button>
         )}
       </div>
+      {p.status === "pending_review" && p.bank_account_id && p.bank_verified && <RevealBankDetails bankAccountId={p.bank_account_id} />}
       {mode && (
         <form onSubmit={submit} className="flex flex-wrap items-center gap-2 rounded-lg bg-gray-950 border border-gray-800 p-2">
           {mode === "paid" ? (

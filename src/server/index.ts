@@ -64,6 +64,8 @@ import { computeCatalog, computePeriod, parsePeriod, periodCalculation, isMonth,
 import { recordQualifiedViewing } from "./viewing.js";
 import { registerPortalRoutes } from "./portal.js";
 import { TAX_FORM_PREFIX, logTaxFormAccess } from "./taxforms.js";
+import { bankEncryptionConfigured } from "./bankcrypto.js";
+import { revealBankAccount, verifyBankAccount } from "./bankaccounts.js";
 import {
   cancelPayoutBatch, createPayoutBatch, listPayoutBatches, markPayoutFailed, markPayoutPaid, payeeBalances,
 } from "./payouts.js";
@@ -2087,6 +2089,36 @@ app.post("/api/admin/tax-forms/:id/review", clerkAuth, requireAdmin, async (c) =
     }
   }
   return c.json({ reviewed: true });
+});
+
+// ── Licensor bank accounts (admin) ──
+app.get("/api/admin/licensors/:id/bank-accounts", clerkAuth, requireAdmin, async (c) => {
+  const id = Number(c.req.param("id"));
+  const [accounts, log] = await Promise.all([
+    query(
+      `SELECT id, holder_name, bank_name, account_type, account_last4, status, submitted_by, submitted_ip, submitted_at,
+         verified_by, verified_at, superseded_at
+       FROM bank_accounts WHERE licensor_id = $1 ORDER BY submitted_at DESC`, [id]),
+    query(
+      `SELECT a.bank_account_id, a.action, a.actor, a.ip, a.created_at FROM bank_access_log a
+       JOIN bank_accounts b ON b.id = a.bank_account_id WHERE b.licensor_id = $1 ORDER BY a.created_at DESC LIMIT 50`, [id]),
+  ]);
+  return c.json({ configured: bankEncryptionConfigured(), accounts: accounts.rows, log: log.rows });
+});
+
+app.post("/api/admin/bank-accounts/:id/reveal", clerkAuth, requireAdmin, async (c) => {
+  c.header("Cache-Control", "no-store");
+  try {
+    const details = await revealBankAccount(Number(c.req.param("id")), c.get("user").email, clientIp(c));
+    return details ? c.json(details) : c.json({ error: "Not found" }, 404);
+  } catch {
+    return c.json({ error: "Couldn't decrypt. Check BANK_DETAILS_ENCRYPTION_KEY in Railway." }, 500);
+  }
+});
+
+app.post("/api/admin/bank-accounts/:id/verify", clerkAuth, requireAdmin, async (c) => {
+  const ok = await verifyBankAccount(Number(c.req.param("id")), c.get("user").email, clientIp(c));
+  return ok ? c.json({ verified: true }) : c.json({ error: "Only the current, unverified account can be verified." }, 409);
 });
 
 // ── Payouts (sent manually from Relay, recorded here) ──

@@ -1,6 +1,7 @@
 import { pool, query } from "./db.js";
 import * as email from "./email.js";
 import { latestTaxForms } from "./taxforms.js";
+import { currentBankAccounts } from "./bankaccounts.js";
 
 // Payouts are sent manually from ReelMotion's Relay account and recorded here.
 const APP_URL = process.env.APP_URL ?? "https://reelmotionapp.com";
@@ -33,22 +34,27 @@ export async function payeeBalances() {
     ORDER BY l.company_name`,
     [HOLDING]
   );
-  const forms = await latestTaxForms(r.rows.map((p) => p.licensor_id));
+  const ids = r.rows.map((p) => p.licensor_id);
+  const [forms, banks] = await Promise.all([latestTaxForms(ids), currentBankAccounts(ids)]);
   return r.rows.map((p) => {
     const balance = Number(p.balance_cents);
     const minimum = p.minimum_payout_cents ?? 2500;
     const form = forms.get(p.licensor_id);
-    // The agreement requires a W-9 (or W-8) before the first payment.
+    const bank = banks.get(p.licensor_id);
+    // The agreement requires a W-9 (or W-8) before the first payment; new bank details need verifying.
     const blocker = balance <= 0 ? "Nothing owed"
       : balance < minimum ? `Below ${money(minimum)} minimum (carries forward)`
       : !form ? "No W-9 on file"
       : form.status === "rejected" ? `${form.form_type} rejected, waiting for a new one`
+      : !bank ? "No bank details on file"
+      : bank.status !== "verified" ? `Bank details (••••${bank.account_last4}) not verified yet`
       : null;
     return {
       licensor_id: p.licensor_id, company_name: p.company_name, contact_email: p.contact_email,
       payment_method: p.payment_method ?? "ACH", balance_cents: balance, minimum_payout_cents: minimum,
       statements: Number(p.statements), periods: (p.periods ?? []).sort(), ready: blocker === null, blocker,
       tax_form: form ? { id: form.id, form_type: form.form_type, status: form.status } : null,
+      bank: bank ? { id: bank.id, bank_name: bank.bank_name, account_type: bank.account_type, account_last4: bank.account_last4, status: bank.status } : null,
     };
   });
 }
@@ -168,9 +174,12 @@ export async function listPayoutBatches() {
        COALESCE(json_agg(json_build_object(
         'id', p.id, 'licensor_id', p.licensor_id, 'company_name', l.company_name, 'contact_email', l.contact_email,
         'amount_cents', p.amount_cents, 'periods', p.periods, 'status', p.status, 'reference', p.reference,
-        'failure_reason', p.failure_reason, 'paid_at', p.paid_at, 'paid_by', p.paid_by) ORDER BY l.company_name)
+        'failure_reason', p.failure_reason, 'paid_at', p.paid_at, 'paid_by', p.paid_by,
+        'bank_account_id', ba.id, 'bank_label', CASE WHEN ba.id IS NULL THEN NULL ELSE ba.bank_name || ' ••••' || ba.account_last4 END,
+        'bank_verified', ba.status = 'verified') ORDER BY l.company_name)
         FILTER (WHERE p.id IS NOT NULL), '[]') AS payouts
      FROM payout_batches b LEFT JOIN payouts p ON p.batch_id = b.id LEFT JOIN licensors l ON l.id = p.licensor_id
+     LEFT JOIN bank_accounts ba ON ba.licensor_id = p.licensor_id AND ba.superseded_at IS NULL
      GROUP BY b.id ORDER BY b.created_at DESC LIMIT 50`
   );
   return batches.rows;

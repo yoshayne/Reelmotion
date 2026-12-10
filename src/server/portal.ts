@@ -7,6 +7,8 @@ import * as email from "./email.js";
 import { hashToken } from "./contracts.js";
 import type { PeriodCalculation } from "./royalties.js";
 import { latestTaxForms, saveTaxForm } from "./taxforms.js";
+import { bankEncryptionConfigured } from "./bankcrypto.js";
+import { type BankInput, currentBankAccounts, saveBankAccount, validateBankInput } from "./bankaccounts.js";
 
 const APP_URL = process.env.APP_URL ?? "https://reelmotionapp.com";
 const COOKIE = "rm_portal";
@@ -144,11 +146,54 @@ export function registerPortalRoutes(app: Hono, clientIp: (c: Context) => string
       contracts: contracts.rows,
       catalog: catalog.rows,
       statements: await statementsFor(holderIds),
+      bankDetailsEnabled: bankEncryptionConfigured(),
+      bankAccounts: Object.fromEntries([...(await currentBankAccounts(ids)).entries()].map(([lid, a]) => [lid, {
+        holder_name: a.holder_name, bank_name: a.bank_name, account_type: a.account_type, account_last4: a.account_last4,
+        status: a.status, submitted_at: a.submitted_at,
+      }])),
       taxForms: Object.fromEntries([...(await latestTaxForms(ids)).entries()].map(([lid, f]) => [lid, {
         form_type: f.form_type, file_name: f.file_name, status: f.status, review_note: f.review_note, uploaded_at: f.uploaded_at,
       }])),
       payouts: payouts.rows,
     });
+  });
+
+  // Bank details for manual payouts. Numbers are encrypted before saving and never shown back in full.
+  app.post("/api/portal/bank-account", async (c) => {
+    const addr = await portalEmail(c);
+    if (!addr) return c.json({ error: "Not signed in" }, 401);
+    if (!bankEncryptionConfigured()) return c.json({ error: "Bank details can't be saved right now. Please try again later or contact ReelMotion." }, 503);
+    try {
+      const n = await redis.incr(`portal_bank:${addr}`);
+      if (n === 1) await redis.expire(`portal_bank:${addr}`, 3600);
+      if (n > 10) return c.json({ error: "Too many attempts. Try again in an hour." }, 429);
+    } catch { /* allow if Redis is down */ }
+    const b = await c.req.json<BankInput & { licensor_id?: number }>().catch(() => ({} as BankInput & { licensor_id?: number }));
+    const licensor = (await licensorsFor(addr)).find((l) => l.id === Number(b.licensor_id));
+    if (!licensor) return c.json({ error: "Not found" }, 404);
+    const invalid = validateBankInput(b);
+    if (invalid) return c.json({ error: invalid }, 400);
+
+    await saveBankAccount(licensor.id, b, addr, clientIp(c));
+    const last4 = (b.account_number ?? "").replace(/[\s-]/g, "").slice(-4);
+    const contact = (await query<{ contact_email: string }>("SELECT contact_email FROM licensors WHERE id = $1", [licensor.id])).rows[0]?.contact_email;
+    // Alert the address on the contract, so an unexpected change gets noticed.
+    if (contact) {
+      email.send(contact, "Your ReelMotion payout bank details were changed", email.layout(`
+        <div class="card">
+          <h1>Payout bank details updated</h1>
+          <p>The bank account for ${licensor.company_name.replace(/[<>&"]/g, "")}'s ReelMotion payments was set to an account ending in ${last4}
+          on ${new Date().toUTCString()}.</p>
+          <p>If you didn't make this change, contact ReelMotion right away. Payments to new bank details are held until ReelMotion verifies them.</p>
+        </div>`)).catch(() => {});
+    }
+    email.notifyAdmin(`Bank details changed: ${licensor.company_name}`, "BANK DETAILS", "A licensor changed their payout bank account", [
+      ["Company", licensor.company_name],
+      ["Account ending", last4],
+      ["Changed by", addr],
+      ["Next step", "Confirm with the licensor by phone, then mark verified in Acquisitions"],
+    ], "warning").catch(() => {});
+    return c.json({ saved: true });
   });
 
   // W-9 / W-8 upload. Stored privately; only admins can open it, and each view is logged.

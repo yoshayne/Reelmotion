@@ -3,6 +3,7 @@ import { Link, useNavigate } from "react-router";
 import { useAdminRole } from "@/react-app/hooks/useAdminRole";
 import { apiFetch } from "@/react-app/utils/api";
 import ContractDocument from "@/react-app/components/ContractDocument";
+import RevealBankDetails from "@/react-app/components/RevealBankDetails";
 import { Copy, FileSignature, Plus, Send, X } from "lucide-react";
 
 interface Contract {
@@ -349,6 +350,101 @@ function TaxForms({ licensorId }: { licensorId: number }) {
   );
 }
 
+interface BankRow {
+  id: number; holder_name: string; bank_name: string; account_type: string; account_last4: string;
+  status: "pending_verification" | "verified"; submitted_by: string; submitted_ip: string | null; submitted_at: string;
+  verified_by: string | null; verified_at: string | null; superseded_at: string | null;
+}
+
+// Payout bank account entered by the licensor. New details must be verified before paying.
+function BankAccounts({ licensorId }: { licensorId: number }) {
+  const [accounts, setAccounts] = useState<BankRow[]>([]);
+  const [log, setLog] = useState<{ action: string; actor: string; ip: string | null; created_at: string }[]>([]);
+  const [configured, setConfigured] = useState(true);
+  const [confirming, setConfirming] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+
+  const load = useCallback(() => {
+    apiFetch(`/api/admin/licensors/${licensorId}/bank-accounts`).then(async (r) => {
+      if (!r.ok) return;
+      const b = await r.json();
+      setAccounts(b.accounts);
+      setLog(b.log);
+      setConfigured(b.configured);
+    });
+  }, [licensorId]);
+  useEffect(load, [load]);
+
+  const current = accounts.find((a) => !a.superseded_at);
+  const verify = async () => {
+    const r = await apiFetch(`/api/admin/bank-accounts/${current!.id}/verify`, { method: "POST" });
+    const b = (await r.json()) as { error?: string };
+    setMessage(r.ok ? "Verified. Payouts to this account are allowed." : b.error ?? "Couldn't verify.");
+    setConfirming(false);
+    load();
+  };
+
+  return (
+    <section className="rounded-xl border border-gray-800 bg-gray-900/50 p-4 space-y-3">
+      <div>
+        <h3 className="font-bold">Bank account</h3>
+        <p className="text-xs text-gray-500">Entered by the licensor in their portal. Numbers are encrypted; revealing them is logged.</p>
+      </div>
+      {!configured && <p className="text-sm text-yellow-300">BANK_DETAILS_ENCRYPTION_KEY isn't set in Railway, so licensors can't save bank details yet.</p>}
+      {!current ? (
+        <p className="text-sm text-gray-400">No bank details yet. Payouts are on hold until the licensor adds them.</p>
+      ) : (
+        <div className="space-y-2 text-sm">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="flex-1 min-w-[12rem]">
+              {current.bank_name} · {current.account_type} ••••{current.account_last4}
+              <span className="block text-xs text-gray-500">
+                {current.holder_name} · entered {new Date(current.submitted_at).toLocaleString()} by {current.submitted_by}{current.submitted_ip ? ` from ${current.submitted_ip}` : ""}
+              </span>
+            </span>
+            {current.status === "verified"
+              ? <span className="text-xs text-emerald-400">Verified by {current.verified_by}</span>
+              : <span className="text-xs text-yellow-300">Not verified</span>}
+          </div>
+          <div className="flex flex-wrap items-start gap-2">
+            <RevealBankDetails bankAccountId={current.id} label="Reveal numbers" />
+            {current.status !== "verified" && (
+              confirming ? (
+                <span className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="text-yellow-300">Confirmed these details with the licensor (by phone, not by replying to an email)?</span>
+                  <button onClick={verify} className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 font-bold">Yes, mark verified</button>
+                  <button onClick={() => setConfirming(false)} className="px-3 py-1.5 rounded-lg border border-gray-700">Cancel</button>
+                </span>
+              ) : (
+                <button onClick={() => setConfirming(true)} className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-xs font-bold">Mark verified</button>
+              )
+            )}
+          </div>
+        </div>
+      )}
+      {message && <p className="text-sm text-gray-300">{message}</p>}
+      {accounts.length > 1 && (
+        <details className="text-xs text-gray-500">
+          <summary className="cursor-pointer">Previous accounts ({accounts.length - 1})</summary>
+          <ul className="mt-1 space-y-0.5">
+            {accounts.filter((a) => a.superseded_at).map((a) => (
+              <li key={a.id}>{a.bank_name} ••••{a.account_last4} · {new Date(a.submitted_at).toLocaleDateString()} – {new Date(a.superseded_at!).toLocaleDateString()}</li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {log.length > 0 && (
+        <details className="text-xs text-gray-500">
+          <summary className="cursor-pointer">Access log</summary>
+          <ul className="mt-1 space-y-0.5">
+            {log.map((e, i) => <li key={i}>{new Date(e.created_at).toLocaleString()} · {e.action} · {e.actor}{e.ip ? ` · ${e.ip}` : ""}</li>)}
+          </ul>
+        </details>
+      )}
+    </section>
+  );
+}
+
 function ContractDetail({ id, onChanged, onClose }: { id: number; onChanged: () => void; onClose: () => void }) {
   const [detail, setDetail] = useState<Detail | null>(null);
   const [editing, setEditing] = useState(false);
@@ -463,6 +559,7 @@ function ContractDetail({ id, onChanged, onClose }: { id: number; onChanged: () 
 
       {c.status === "signed" && <ContractCatalog contractId={c.id} onChanged={load} />}
       {c.status === "signed" && <TaxForms licensorId={c.licensor_id} />}
+      {c.status === "signed" && <BankAccounts licensorId={c.licensor_id} />}
 
       <ContractDocument html={detail.html} />
 
