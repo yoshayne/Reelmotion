@@ -4,6 +4,7 @@ import { useAdminRole } from "@/react-app/hooks/useAdminRole";
 import { apiFetch } from "@/react-app/utils/api";
 import RoyaltyCatalog from "@/react-app/pages/admin/RoyaltyCatalog";
 import RoyaltyPeriod from "@/react-app/pages/admin/RoyaltyPeriod";
+import RoyaltyPayouts from "@/react-app/pages/admin/RoyaltyPayouts";
 import {
   ChevronLeft, Plus, Pencil, Trash2, DollarSign, Clock,
   CheckCircle, AlertCircle, Play, X, ChevronDown, ChevronUp,
@@ -74,7 +75,7 @@ interface Overview {
 interface VideoOption { id: number; title: string; content_type: string; }
 interface SeriesOption { id: number; title: string; }
 
-type Tab = "overview" | "close" | "rights" | "statements";
+type Tab = "overview" | "close" | "payouts" | "rights" | "statements";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -247,6 +248,7 @@ export default function AdminRoyalties() {
   const TABS: { key: Tab; label: string }[] = [
     { key: "overview", label: "Revenue Overview" },
     { key: "close", label: "Monthly Close" },
+    { key: "payouts", label: "Payouts" },
     { key: "rights", label: "Rights & Holders" },
     { key: "statements", label: "Statements" },
   ];
@@ -319,6 +321,9 @@ export default function AdminRoyalties() {
 
             {/* ── MONTHLY CLOSE TAB ── */}
             {tab === "close" && <RoyaltyPeriod onFinalized={() => loadAll()} />}
+
+            {/* ── PAYOUTS TAB ── */}
+            {tab === "payouts" && <RoyaltyPayouts />}
 
             {/* ── RIGHTS & HOLDERS TAB ── */}
             {tab === "rights" && (

@@ -804,5 +804,42 @@ export async function runMigrations() {
     )
   `);
 
+  // Payouts through Trolley. Bank details and tax forms live only at Trolley; we keep its recipient id and status.
+  for (const col of ["trolley_recipient_id TEXT", "trolley_status TEXT", "trolley_status_checked_at TIMESTAMPTZ"]) {
+    await query(`ALTER TABLE licensors ADD COLUMN IF NOT EXISTS ${col}`);
+  }
+  await query(`
+    CREATE TABLE IF NOT EXISTS payout_batches (
+      id SERIAL PRIMARY KEY,
+      status TEXT NOT NULL DEFAULT 'pending_review',
+      trolley_batch_id TEXT,
+      total_cents INTEGER NOT NULL DEFAULT 0,
+      created_by TEXT,
+      sent_by TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      sent_at TIMESTAMPTZ,
+      completed_at TIMESTAMPTZ,
+      last_synced_at TIMESTAMPTZ,
+      error TEXT
+    )
+  `);
+  await query(`
+    CREATE TABLE IF NOT EXISTS payouts (
+      id SERIAL PRIMARY KEY,
+      batch_id INTEGER NOT NULL REFERENCES payout_batches(id) ON DELETE CASCADE,
+      licensor_id INTEGER NOT NULL REFERENCES licensors(id),
+      amount_cents INTEGER NOT NULL,
+      statement_ids INTEGER[] NOT NULL,
+      periods TEXT[] NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending_review',
+      trolley_payment_id TEXT,
+      trolley_status TEXT,
+      failure_reason TEXT,
+      paid_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+
   console.log("DB migrations complete.");
 }

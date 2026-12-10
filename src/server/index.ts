@@ -63,6 +63,11 @@ import { overview, details, parseRange, DETAIL_METRICS, type DetailMetric } from
 import { computeCatalog, computePeriod, parsePeriod, periodCalculation, isMonth, monthHasEnded, COMPENSATION_TYPES } from "./royalties.js";
 import { recordQualifiedViewing } from "./viewing.js";
 import { registerPortalRoutes } from "./portal.js";
+import { TrolleyError, trolleyConfigured } from "./trolley.js";
+import {
+  cancelPayoutBatch, createPayoutBatch, listPayoutBatches, payeeBalances, refreshRecipient,
+  sendPayoutBatch, syncOpenPayoutBatches, syncPayoutBatch,
+} from "./payouts.js";
 import {
   CONTRACT_SELECT, CONTRACT_TEMPLATE_VERSION, INVITE_DAYS, type ContractRow,
   hashToken, logContractEvent, newInviteToken, renderContractHtml, sha256,
@@ -2028,6 +2033,54 @@ app.post("/api/admin/contracts/:id/titles/:entryId/remove", clerkAuth, requireAd
 
 registerPortalRoutes(app, clientIp);
 
+// ── Payouts (Trolley) ──
+const payoutError = (c: Context, err: unknown) =>
+  c.json({ error: err instanceof Error ? err.message : "Payout request failed" }, err instanceof TrolleyError && err.status < 500 ? 400 : 502);
+
+app.get("/api/admin/payouts", clerkAuth, requireAdmin, async (c) => {
+  const [payees, batches] = await Promise.all([payeeBalances(), listPayoutBatches()]);
+  return c.json({ configured: trolleyConfigured(), payees, batches });
+});
+
+app.post("/api/admin/payouts/recipients/:licensorId/refresh", clerkAuth, requireAdmin, async (c) => {
+  try {
+    return c.json({ status: await refreshRecipient(Number(c.req.param("licensorId"))) });
+  } catch (err) {
+    return payoutError(c, err);
+  }
+});
+
+app.post("/api/admin/payouts/batches", clerkAuth, requireAdmin, async (c) => {
+  const b = await c.req.json<{ licensor_ids?: number[] }>().catch(() => ({} as { licensor_ids?: number[] }));
+  const ids = (b.licensor_ids ?? []).map(Number).filter(Number.isInteger);
+  if (!ids.length) return c.json({ error: "Pick at least one licensor." }, 400);
+  return c.json(await createPayoutBatch(ids, c.get("user").email));
+});
+
+app.post("/api/admin/payouts/batches/:id/send", clerkAuth, requireAdmin, async (c) => {
+  if (!trolleyConfigured()) return c.json({ error: "Add TROLLEY_ACCESS_KEY and TROLLEY_SECRET_KEY in Railway first." }, 400);
+  try {
+    await sendPayoutBatch(Number(c.req.param("id")), c.get("user").email);
+    return c.json({ sent: true });
+  } catch (err) {
+    return payoutError(c, err);
+  }
+});
+
+app.post("/api/admin/payouts/batches/:id/sync", clerkAuth, requireAdmin, async (c) => {
+  try {
+    await syncPayoutBatch(Number(c.req.param("id")));
+    return c.json({ synced: true });
+  } catch (err) {
+    return payoutError(c, err);
+  }
+});
+
+app.post("/api/admin/payouts/batches/:id/cancel", clerkAuth, requireAdmin, async (c) => {
+  const ok = await cancelPayoutBatch(Number(c.req.param("id")));
+  return ok ? c.json({ canceled: true }) : c.json({ error: "Only a batch that hasn't been sent can be canceled." }, 409);
+});
+
 // Public signing endpoints: the private link's token is the only credential.
 async function contractForToken(token: string) {
   if (!token || token.length < 20) return null;
@@ -3910,6 +3963,7 @@ async function startServer() {
   const runStripeSync = () => {
     syncStripeSubscriptions().catch((err) => console.error("[stripe-sync] subscriptions failed (non-fatal):", err));
     syncStripePayments().catch((err) => console.error("[stripe-sync] payments failed (non-fatal):", err));
+    syncOpenPayoutBatches().catch((err) => console.error("[payouts] sync failed (non-fatal):", err));
   };
   runStripeSync();
   setInterval(runStripeSync, 60 * 60 * 1000);
