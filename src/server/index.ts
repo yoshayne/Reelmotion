@@ -62,6 +62,7 @@ import { listCampaigns, sendTestCampaign, sendCampaign, verifyUnsubscribeToken }
 import { overview, details, parseRange, DETAIL_METRICS, type DetailMetric } from "./analytics.js";
 import { computeCatalog, computePeriod, parsePeriod, periodCalculation, isMonth, monthHasEnded, COMPENSATION_TYPES } from "./royalties.js";
 import { recordQualifiedViewing } from "./viewing.js";
+import { registerPortalRoutes } from "./portal.js";
 import {
   CONTRACT_SELECT, CONTRACT_TEMPLATE_VERSION, INVITE_DAYS, type ContractRow,
   hashToken, logContractEvent, newInviteToken, renderContractHtml, sha256,
@@ -1935,6 +1936,7 @@ async function sendCatalogNotice(contract: ContractRow, change: "added" | "remov
         <p>${change === "added"
           ? `${titles.length === 1 ? "It earns" : "They earn"} your ${Number(contract.revenue_share_percent)}% revenue share from today.`
           : "Amounts already earned are not affected."}</p>
+        <a class="btn" href="${APP_URL}/portal">View your catalog</a>
       </div>`)
   );
 }
@@ -2023,6 +2025,8 @@ app.post("/api/admin/contracts/:id/titles/:entryId/remove", clerkAuth, requireAd
   await logContractEvent(contract.id, "title_removed", actor, { title, noticeEmailed: emailed });
   return c.json({ removed: true });
 });
+
+registerPortalRoutes(app, clientIp);
 
 // Public signing endpoints: the private link's token is the only credential.
 async function contractForToken(token: string) {
@@ -2118,7 +2122,9 @@ app.post("/api/contracts/sign/:token", async (c) => {
     <div class="row"><span class="label">Signed at</span><span>${signedAt}</span></div>
     <div class="row"><span class="label">Document fingerprint (SHA-256)</span><span style="word-break:break-all">${hash}</span></div></div>`;
   const copy = email.layout(`<div class="card"><h1>Signed: ReelMotion Content Acquisition Agreement</h1>
-    <p>Contract #${contract.id} with ${fresh.company_name.replace(/[<>&"]/g, "")} is signed. Keep this email as your copy.</p></div>
+    <p>Contract #${contract.id} with ${fresh.company_name.replace(/[<>&"]/g, "")} is signed. Keep this email as your copy.</p>
+    <p>You can see your agreement, your titles on ReelMotion and your monthly statements anytime in your licensor portal.</p>
+    <a class="btn" href="${APP_URL}/portal">Open licensor portal</a></div>
     ${certificate}<div class="card" style="color:#ddd">${signedHtml}</div>`);
   email.send(fresh.contact_email, "Your signed ReelMotion content agreement", copy).catch(() => {});
   email.notifyAdmin(`Contract signed: ${fresh.company_name}`, "CONTRACT SIGNED", "A content agreement was signed", [

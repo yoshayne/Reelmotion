@@ -44,6 +44,7 @@ import AdminRoyalties from "@/react-app/pages/admin/AdminRoyalties";
 import ActivateTVPage from "@/react-app/pages/ActivateTV";
 import NativeSigninComplete from "@/react-app/pages/NativeSigninComplete";
 import ContractSign from "@/react-app/pages/ContractSign";
+import LicensorPortal, { PortalLoginCallback } from "@/react-app/pages/LicensorPortal";
 import AdminAcquisitions from "@/react-app/pages/admin/AdminAcquisitions";
 import NativeSignin from "@/react-app/pages/NativeSignin";
 import ActingClasses from "@/react-app/pages/ActingClasses";
@@ -58,6 +59,8 @@ function Layout({ children }: { children: React.ReactNode }) {
     location.pathname === "/sso-callback" ||
     location.pathname.startsWith("/watch/") ||
     location.pathname.startsWith("/sign/") ||
+    location.pathname === "/portal" ||
+    location.pathname.startsWith("/portal/") ||
     location.pathname === "/account" ||
     location.pathname === "/subscribe";
   return (
@@ -112,6 +115,8 @@ export default function App() {
           <Route path="/contest/terms" element={<ContestTerms />} />
           <Route path="/sso-callback" element={<SSOCallback />} />
           <Route path="/sign/:token" element={<ContractSign />} />
+          <Route path="/portal" element={<LicensorPortal />} />
+          <Route path="/portal/login/:token" element={<PortalLoginCallback />} />
           <Route path="/admin/acquisitions" element={<AdminAcquisitions />} />
           <Route path="/auth-callback" element={<SSOCallback />} />
           <Route path="/native-signin" element={<NativeSignin />} />

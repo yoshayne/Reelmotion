@@ -784,5 +784,25 @@ export async function runMigrations() {
   await query(`CREATE UNIQUE INDEX IF NOT EXISTS contract_titles_one_active_idx ON contract_titles (video_id) WHERE removed_at IS NULL`);
   await query(`CREATE INDEX IF NOT EXISTS contract_titles_contract_idx ON contract_titles (contract_id)`);
 
+  // Licensor portal: one-time sign-in links and sessions (only hashes of tokens are stored).
+  await query(`
+    CREATE TABLE IF NOT EXISTS portal_login_tokens (
+      token_hash TEXT PRIMARY KEY,
+      email TEXT NOT NULL,
+      expires_at TIMESTAMPTZ NOT NULL,
+      used_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  await query(`
+    CREATE TABLE IF NOT EXISTS portal_sessions (
+      token_hash TEXT PRIMARY KEY,
+      email TEXT NOT NULL,
+      expires_at TIMESTAMPTZ NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      last_seen_at TIMESTAMPTZ
+    )
+  `);
+
   console.log("DB migrations complete.");
 }
