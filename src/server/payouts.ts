@@ -1,5 +1,6 @@
 import { pool, query } from "./db.js";
 import * as email from "./email.js";
+import { latestTaxForms } from "./taxforms.js";
 
 // Payouts are sent manually from ReelMotion's Relay account and recorded here.
 const APP_URL = process.env.APP_URL ?? "https://reelmotionapp.com";
@@ -32,16 +33,22 @@ export async function payeeBalances() {
     ORDER BY l.company_name`,
     [HOLDING]
   );
+  const forms = await latestTaxForms(r.rows.map((p) => p.licensor_id));
   return r.rows.map((p) => {
     const balance = Number(p.balance_cents);
     const minimum = p.minimum_payout_cents ?? 2500;
+    const form = forms.get(p.licensor_id);
+    // The agreement requires a W-9 (or W-8) before the first payment.
     const blocker = balance <= 0 ? "Nothing owed"
       : balance < minimum ? `Below ${money(minimum)} minimum (carries forward)`
+      : !form ? "No W-9 on file"
+      : form.status === "rejected" ? `${form.form_type} rejected, waiting for a new one`
       : null;
     return {
       licensor_id: p.licensor_id, company_name: p.company_name, contact_email: p.contact_email,
       payment_method: p.payment_method ?? "ACH", balance_cents: balance, minimum_payout_cents: minimum,
       statements: Number(p.statements), periods: (p.periods ?? []).sort(), ready: blocker === null, blocker,
+      tax_form: form ? { id: form.id, form_type: form.form_type, status: form.status } : null,
     };
   });
 }

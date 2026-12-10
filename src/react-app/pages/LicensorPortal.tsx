@@ -16,7 +16,97 @@ interface Statement {
 interface CatalogItem { id: number; contract_id: number; title: string; series_title: string | null; season_number: number | null; episode_number: number | null; added_at: string; removed_at: string | null }
 interface Payout { id: number; licensor_id: number; amount_cents: number; periods: string[]; status: "paid"; paid_at: string | null; reference: string | null }
 
+interface TaxForm { form_type: string; file_name: string; status: "received" | "accepted" | "rejected"; review_note: string | null; uploaded_at: string }
+
+const TAX_STATUS: Record<TaxForm["status"], { text: string; cls: string }> = {
+  received: { text: "Received, under review", cls: "bg-blue-600/20 text-blue-300" },
+  accepted: { text: "Accepted", cls: "bg-emerald-600/20 text-emerald-400" },
+  rejected: { text: "Needs a new upload", cls: "bg-red-900/40 text-red-300" },
+};
+
+// W-9 (or W-8 for non-US licensors). Required before the first payment.
+function TaxFormCard({ licensorId, companyName, form, onUploaded }: {
+  licensorId: number; companyName: string; form: TaxForm | undefined; onUploaded: () => void;
+}) {
+  const [formType, setFormType] = useState("W-9");
+  const [file, setFile] = useState<File | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const [open, setOpen] = useState(!form || form.status === "rejected");
+
+  const upload = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!file) return;
+    setBusy(true);
+    setMessage(null);
+    try {
+      const body = new FormData();
+      body.append("file", file);
+      body.append("form_type", formType);
+      body.append("licensor_id", String(licensorId));
+      const r = await fetch("/api/portal/tax-form", { method: "POST", body });
+      const b = (await r.json()) as { error?: string };
+      if (!r.ok) throw new Error(b.error ?? "Upload failed.");
+      setMessage("Uploaded. ReelMotion will review it shortly.");
+      setFile(null);
+      setOpen(false);
+      onUploaded();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "Upload failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const status = form ? TAX_STATUS[form.status] : null;
+  return (
+    <div className="rounded-xl border border-gray-800 bg-gray-900/40 p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="font-bold">Tax form{companyName ? ` · ${companyName}` : ""}</h2>
+          <p className="text-xs text-gray-500">A W-9 is required before your first payment. Non-US licensors use a W-8BEN or W-8BEN-E.</p>
+        </div>
+        {status ? <span className={`text-xs px-2.5 py-1 rounded-full font-bold ${status.cls}`}>{form!.form_type}: {status.text}</span>
+          : <span className="text-xs px-2.5 py-1 rounded-full font-bold bg-yellow-600/20 text-yellow-300">Not uploaded</span>}
+      </div>
+      {form && <p className="text-xs text-gray-500">{form.file_name} · uploaded {new Date(form.uploaded_at).toLocaleDateString()}</p>}
+      {form?.status === "rejected" && form.review_note && <p className="text-sm text-red-300">ReelMotion's note: {form.review_note}</p>}
+
+      {open ? (
+        <form onSubmit={upload} className="space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-[10rem_1fr] gap-2">
+            <select value={formType} onChange={(e) => setFormType(e.target.value)} aria-label="Form type"
+              className="bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-red-600">
+              <option value="W-9">W-9</option>
+              <option value="W-8BEN">W-8BEN</option>
+              <option value="W-8BEN-E">W-8BEN-E</option>
+            </select>
+            <input type="file" accept="application/pdf,image/png,image/jpeg" aria-label="Tax form file"
+              onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+              className="text-sm text-gray-300 file:mr-3 file:px-3 file:py-1.5 file:rounded-lg file:border-0 file:bg-gray-700 file:text-white" />
+          </div>
+          <p className="text-xs text-gray-500">
+            PDF, JPG or PNG up to 10 MB. Need the form? Download the{" "}
+            <a href="https://www.irs.gov/pub/irs-pdf/fw9.pdf" target="_blank" rel="noopener noreferrer" className="text-red-400 hover:underline">IRS W-9 (PDF)</a>.
+            It's stored privately and only ReelMotion's administrators can open it.
+          </p>
+          <div className="flex gap-2">
+            <button type="submit" disabled={busy || !file} className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-sm font-bold disabled:opacity-40">
+              {busy ? "Uploading…" : "Upload"}
+            </button>
+            {form && <button type="button" onClick={() => setOpen(false)} className="px-4 py-2 rounded-lg border border-gray-700 text-sm">Cancel</button>}
+          </div>
+        </form>
+      ) : (
+        <button onClick={() => setOpen(true)} className="text-sm text-gray-400 hover:text-white">Upload a new form</button>
+      )}
+      {message && <p className="text-sm text-gray-300">{message}</p>}
+    </div>
+  );
+}
+
 interface Me {
+  taxForms: Record<string, TaxForm>;
   email: string;
   payouts: Payout[];
   licensors: { id: number; company_name: string; contact_name: string | null }[];
@@ -227,6 +317,13 @@ export default function LicensorPortal() {
             <p className="text-xs text-gray-500">{x.k}</p>
             <p className="text-lg font-black mt-0.5">{x.v}</p>
           </div>
+        ))}
+      </div>
+
+      <div className="space-y-3 mb-3">
+        {me.licensors.map((l) => (
+          <TaxFormCard key={l.id} licensorId={l.id} companyName={me.licensors.length > 1 ? l.company_name : ""}
+            form={me.taxForms[String(l.id)]} onUploaded={load} />
         ))}
       </div>
 

@@ -63,6 +63,7 @@ import { overview, details, parseRange, DETAIL_METRICS, type DetailMetric } from
 import { computeCatalog, computePeriod, parsePeriod, periodCalculation, isMonth, monthHasEnded, COMPENSATION_TYPES } from "./royalties.js";
 import { recordQualifiedViewing } from "./viewing.js";
 import { registerPortalRoutes } from "./portal.js";
+import { TAX_FORM_PREFIX, logTaxFormAccess } from "./taxforms.js";
 import {
   cancelPayoutBatch, createPayoutBatch, listPayoutBatches, markPayoutFailed, markPayoutPaid, payeeBalances,
 } from "./payouts.js";
@@ -1094,6 +1095,11 @@ app.get("/api/images/*", async (c) => {
     return c.json({ error: "No key" }, 400);
   }
   const key = decodeURIComponent(raw);
+  // Tax forms hold SSNs/EINs: never reachable through the public proxy.
+  if (key.replace(/^\/+/, "").startsWith(TAX_FORM_PREFIX)) {
+    c.header("Cache-Control", "no-store");
+    return c.json({ error: "Not found" }, 404);
+  }
   try {
     const url = await getSignedDownloadUrl(key);
     // Allow the browser to cache this redirect slightly under the signed URL's 1-hour TTL
@@ -2030,6 +2036,58 @@ app.post("/api/admin/contracts/:id/titles/:entryId/remove", clerkAuth, requireAd
 });
 
 registerPortalRoutes(app, clientIp);
+
+// ── Licensor tax forms (admin) ──
+app.get("/api/admin/licensors/:id/tax-forms", clerkAuth, requireAdmin, async (c) => {
+  const id = Number(c.req.param("id"));
+  const [forms, log] = await Promise.all([
+    query(
+      `SELECT id, form_type, file_name, content_type, size_bytes, status, review_note, uploaded_at, uploaded_by, reviewed_at, reviewed_by
+       FROM tax_forms WHERE licensor_id = $1 ORDER BY uploaded_at DESC`, [id]),
+    query(
+      `SELECT a.tax_form_id, a.action, a.actor, a.ip, a.created_at FROM tax_form_access_log a
+       JOIN tax_forms t ON t.id = a.tax_form_id WHERE t.licensor_id = $1 ORDER BY a.created_at DESC LIMIT 50`, [id]),
+  ]);
+  return c.json({ forms: forms.rows, log: log.rows });
+});
+
+// A 60-second link to view one form; every request is logged.
+app.get("/api/admin/tax-forms/:id/download", clerkAuth, requireAdmin, async (c) => {
+  const id = Number(c.req.param("id"));
+  const f = await query<{ file_key: string }>("SELECT file_key FROM tax_forms WHERE id = $1", [id]);
+  if (!f.rows[0]) return c.json({ error: "Not found" }, 404);
+  await logTaxFormAccess(id, "viewed", c.get("user").email, clientIp(c));
+  c.header("Cache-Control", "no-store");
+  return c.json({ url: await getSignedDownloadUrl(f.rows[0].file_key, 60) });
+});
+
+app.post("/api/admin/tax-forms/:id/review", clerkAuth, requireAdmin, async (c) => {
+  const id = Number(c.req.param("id"));
+  const b = await c.req.json<{ status?: string; note?: string }>().catch(() => ({} as { status?: string; note?: string }));
+  if (b.status !== "accepted" && b.status !== "rejected") return c.json({ error: "Choose accept or reject." }, 400);
+  const note = (b.note ?? "").trim().slice(0, 500) || null;
+  if (b.status === "rejected" && !note) return c.json({ error: "Tell the licensor what needs fixing." }, 400);
+  const actor = c.get("user").email;
+  const r = await query<{ licensor_id: number; form_type: string }>(
+    `UPDATE tax_forms SET status = $2, review_note = $3, reviewed_by = $4, reviewed_at = NOW() WHERE id = $1 RETURNING licensor_id, form_type`,
+    [id, b.status, note, actor]
+  );
+  if (!r.rows[0]) return c.json({ error: "Not found" }, 404);
+  await logTaxFormAccess(id, b.status, actor, clientIp(c));
+  if (b.status === "rejected") {
+    const l = (await query<{ contact_email: string }>("SELECT contact_email FROM licensors WHERE id = $1", [r.rows[0].licensor_id])).rows[0];
+    if (l) {
+      email.send(l.contact_email, `Please re-upload your ${r.rows[0].form_type}`, email.layout(`
+        <div class="card">
+          <h1>Your tax form needs an update</h1>
+          <p>ReelMotion couldn't accept the ${r.rows[0].form_type} you uploaded: ${note!.replace(/[<>&"]/g, "")}</p>
+          <p>Please upload a corrected form in your licensor portal. Payments can't be sent until it's on file.</p>
+          <a class="btn" href="${APP_URL}/portal">Open licensor portal</a>
+        </div>`)).catch(() => {});
+    }
+  }
+  return c.json({ reviewed: true });
+});
 
 // ── Payouts (sent manually from Relay, recorded here) ──
 app.get("/api/admin/payouts", clerkAuth, requireAdmin, async (c) => {

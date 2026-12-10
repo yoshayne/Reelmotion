@@ -6,6 +6,7 @@ import { redis } from "./redis.js";
 import * as email from "./email.js";
 import { hashToken } from "./contracts.js";
 import type { PeriodCalculation } from "./royalties.js";
+import { latestTaxForms, saveTaxForm } from "./taxforms.js";
 
 const APP_URL = process.env.APP_URL ?? "https://reelmotionapp.com";
 const COOKIE = "rm_portal";
@@ -143,8 +144,31 @@ export function registerPortalRoutes(app: Hono, clientIp: (c: Context) => string
       contracts: contracts.rows,
       catalog: catalog.rows,
       statements: await statementsFor(holderIds),
+      taxForms: Object.fromEntries([...(await latestTaxForms(ids)).entries()].map(([lid, f]) => [lid, {
+        form_type: f.form_type, file_name: f.file_name, status: f.status, review_note: f.review_note, uploaded_at: f.uploaded_at,
+      }])),
       payouts: payouts.rows,
     });
+  });
+
+  // W-9 / W-8 upload. Stored privately; only admins can open it, and each view is logged.
+  app.post("/api/portal/tax-form", async (c) => {
+    const addr = await portalEmail(c);
+    if (!addr) return c.json({ error: "Not signed in" }, 401);
+    const form = await c.req.formData().catch(() => null);
+    const file = form?.get("file");
+    if (!(file instanceof File)) return c.json({ error: "Choose a file to upload." }, 400);
+    const licensorId = Number(form?.get("licensor_id"));
+    const licensor = (await licensorsFor(addr)).find((l) => l.id === licensorId);
+    if (!licensor) return c.json({ error: "Not found" }, 404);
+    const saved = await saveTaxForm({ licensorId, formType: String(form?.get("form_type") ?? ""), file, uploadedBy: addr });
+    if ("error" in saved) return c.json({ error: saved.error }, 400);
+    email.notifyAdmin(`Tax form uploaded: ${licensor.company_name}`, "TAX FORM", "A licensor uploaded a tax form", [
+      ["Company", licensor.company_name],
+      ["Form", String(form?.get("form_type"))],
+      ["Uploaded by", addr],
+    ]).catch(() => {});
+    return c.json({ uploaded: true });
   });
 
   app.get("/api/portal/contracts/:id", async (c) => {

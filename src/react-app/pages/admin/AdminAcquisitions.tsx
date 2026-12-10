@@ -7,6 +7,7 @@ import { Copy, FileSignature, Plus, Send, X } from "lucide-react";
 
 interface Contract {
   id: number;
+  licensor_id: number;
   status: "draft" | "sent" | "signed" | "void";
   revenue_share_percent: string;
   effective_date: string | null;
@@ -252,6 +253,102 @@ function ContractCatalog({ contractId, onChanged }: { contractId: number; onChan
   );
 }
 
+interface TaxFormRow {
+  id: number; form_type: string; file_name: string; size_bytes: number; status: "received" | "accepted" | "rejected";
+  review_note: string | null; uploaded_at: string; uploaded_by: string; reviewed_at: string | null; reviewed_by: string | null;
+}
+
+// W-9 / W-8 forms. Opening one creates a 60-second link and is logged.
+function TaxForms({ licensorId }: { licensorId: number }) {
+  const [forms, setForms] = useState<TaxFormRow[]>([]);
+  const [log, setLog] = useState<{ tax_form_id: number; action: string; actor: string; ip: string | null; created_at: string }[]>([]);
+  const [rejecting, setRejecting] = useState<number | null>(null);
+  const [note, setNote] = useState("");
+  const [message, setMessage] = useState<string | null>(null);
+
+  const load = useCallback(() => {
+    apiFetch(`/api/admin/licensors/${licensorId}/tax-forms`).then(async (r) => {
+      if (!r.ok) return;
+      const b = await r.json();
+      setForms(b.forms);
+      setLog(b.log);
+    });
+  }, [licensorId]);
+  useEffect(load, [load]);
+
+  const view = async (id: number) => {
+    const r = await apiFetch(`/api/admin/tax-forms/${id}/download`);
+    const b = (await r.json()) as { url?: string; error?: string };
+    if (!r.ok || !b.url) return setMessage(b.error ?? "Couldn't open the form.");
+    window.open(b.url, "_blank", "noopener,noreferrer");
+    load();
+  };
+
+  const review = async (id: number, status: "accepted" | "rejected") => {
+    setMessage(null);
+    const r = await apiFetch(`/api/admin/tax-forms/${id}/review`, { method: "POST", body: JSON.stringify({ status, note }) });
+    const b = (await r.json()) as { error?: string };
+    if (!r.ok) return setMessage(b.error ?? "Couldn't save the review.");
+    setRejecting(null);
+    setNote("");
+    setMessage(status === "accepted" ? "Accepted." : "Rejected. The licensor was emailed your note.");
+    load();
+  };
+
+  return (
+    <section className="rounded-xl border border-gray-800 bg-gray-900/50 p-4 space-y-3">
+      <div>
+        <h3 className="font-bold">Tax forms</h3>
+        <p className="text-xs text-gray-500">Uploaded by the licensor in their portal. Required before the first payment. Contains SSN/EIN: open only when needed.</p>
+      </div>
+      {forms.length === 0 ? (
+        <p className="text-sm text-yellow-300">No W-9 uploaded yet. Payouts to this licensor are on hold until one is.</p>
+      ) : (
+        <ul className="divide-y divide-gray-800">
+          {forms.map((f, i) => (
+            <li key={f.id} className="py-2 space-y-2 text-sm">
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="flex-1 min-w-[12rem]">
+                  <span className="font-medium">{f.form_type}</span> · {f.file_name}{i > 0 && <span className="text-gray-500"> (older)</span>}
+                  <span className="block text-xs text-gray-500">
+                    Uploaded {new Date(f.uploaded_at).toLocaleDateString()} by {f.uploaded_by} · {Math.round(f.size_bytes / 1024)} KB
+                    {f.reviewed_by ? ` · ${f.status} by ${f.reviewed_by}` : ""}
+                  </span>
+                  {f.review_note && <span className="block text-xs text-red-300">Note: {f.review_note}</span>}
+                </span>
+                <span className={`text-xs capitalize ${f.status === "accepted" ? "text-emerald-400" : f.status === "rejected" ? "text-red-300" : "text-blue-300"}`}>{f.status}</span>
+                <button onClick={() => view(f.id)} className="px-3 py-1.5 rounded-lg border border-gray-700 text-xs">Open</button>
+                {f.status !== "accepted" && i === 0 && (
+                  <button onClick={() => review(f.id, "accepted")} className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-xs font-bold">Accept</button>
+                )}
+                {f.status !== "rejected" && i === 0 && rejecting !== f.id && (
+                  <button onClick={() => setRejecting(f.id)} className="px-3 py-1.5 rounded-lg border border-gray-700 text-xs text-red-300">Reject</button>
+                )}
+              </div>
+              {rejecting === f.id && (
+                <div className="flex flex-wrap gap-2">
+                  <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="What needs fixing (sent to the licensor)" aria-label="Rejection note" className={`${input} flex-1`} />
+                  <button onClick={() => review(f.id, "rejected")} disabled={!note.trim()} className="px-3 py-1.5 rounded-lg bg-red-700 text-xs font-bold disabled:opacity-40">Reject</button>
+                  <button onClick={() => setRejecting(null)} className="px-3 py-1.5 rounded-lg border border-gray-700 text-xs">Cancel</button>
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {message && <p className="text-sm text-gray-300">{message}</p>}
+      {log.length > 0 && (
+        <details className="text-xs text-gray-500">
+          <summary className="cursor-pointer">Access log</summary>
+          <ul className="mt-1 space-y-0.5">
+            {log.map((e, i) => <li key={i}>{new Date(e.created_at).toLocaleString()} · {e.action} · {e.actor}{e.ip ? ` · ${e.ip}` : ""}</li>)}
+          </ul>
+        </details>
+      )}
+    </section>
+  );
+}
+
 function ContractDetail({ id, onChanged, onClose }: { id: number; onChanged: () => void; onClose: () => void }) {
   const [detail, setDetail] = useState<Detail | null>(null);
   const [editing, setEditing] = useState(false);
@@ -365,6 +462,7 @@ function ContractDetail({ id, onChanged, onClose }: { id: number; onChanged: () 
       )}
 
       {c.status === "signed" && <ContractCatalog contractId={c.id} onChanged={load} />}
+      {c.status === "signed" && <TaxForms licensorId={c.licensor_id} />}
 
       <ContractDocument html={detail.html} />
 

@@ -838,5 +838,35 @@ export async function runMigrations() {
   await query(`ALTER TABLE payouts ADD COLUMN IF NOT EXISTS reference TEXT`);
   await query(`ALTER TABLE payouts ADD COLUMN IF NOT EXISTS paid_by TEXT`);
 
+  // Licensor tax forms (W-9 / W-8). Files live under the private "tax-forms/" prefix, never served by
+  // the public image proxy; every admin download and review is logged.
+  await query(`
+    CREATE TABLE IF NOT EXISTS tax_forms (
+      id SERIAL PRIMARY KEY,
+      licensor_id INTEGER NOT NULL REFERENCES licensors(id) ON DELETE CASCADE,
+      form_type TEXT NOT NULL,
+      file_key TEXT NOT NULL,
+      file_name TEXT NOT NULL,
+      content_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'received',
+      review_note TEXT,
+      uploaded_by TEXT NOT NULL,
+      uploaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      reviewed_by TEXT,
+      reviewed_at TIMESTAMPTZ
+    )
+  `);
+  await query(`
+    CREATE TABLE IF NOT EXISTS tax_form_access_log (
+      id SERIAL PRIMARY KEY,
+      tax_form_id INTEGER NOT NULL REFERENCES tax_forms(id) ON DELETE CASCADE,
+      action TEXT NOT NULL,
+      actor TEXT NOT NULL,
+      ip TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+
   console.log("DB migrations complete.");
 }
