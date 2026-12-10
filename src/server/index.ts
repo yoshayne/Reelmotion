@@ -2261,7 +2261,7 @@ app.post("/api/contracts/sign/:token", async (c) => {
     <p>Contract #${contract.id} with ${fresh.company_name.replace(/[<>&"]/g, "")} is signed. Keep this email as your copy.</p>
     <p>You can see your agreement, your titles on ReelMotion and your monthly statements anytime in your licensor portal.</p>
     <a class="btn" href="${APP_URL}/portal">Open licensor portal</a></div>
-    ${certificate}<div class="card" style="color:#ddd">${signedHtml}</div>`);
+    ${certificate}<div class="card">${signedHtml}</div>`);
   email.send(fresh.contact_email, "Your signed ReelMotion content agreement", copy).catch(() => {});
   email.notifyAdmin(`Contract signed: ${fresh.company_name}`, "CONTRACT SIGNED", "A content agreement was signed", [
     ["Company", fresh.company_name],

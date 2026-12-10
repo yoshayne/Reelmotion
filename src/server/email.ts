@@ -37,36 +37,82 @@ export async function send(to: string, subject: string, html: string): Promise<b
 
 // ─── Shared layout ────────────────────────────────────────────────────────────
 
+// Email clients (Gmail especially) drop <style> rules, ignore flexbox, and recolor dark designs
+// unevenly in dark mode. So emails use a light design with every style inlined on its element,
+// and label/value rows are rendered as tables.
+const C = { text: "#111827", body: "#374151", muted: "#6b7280", line: "#e5e7eb", red: "#E8001D", page: "#f4f4f5" };
+
+const STYLES: Record<string, string> = {
+  h1: `font-size:22px;line-height:1.3;font-weight:800;margin:0 0 12px;color:${C.text}`,
+  h2: `font-size:17px;line-height:1.35;font-weight:800;margin:20px 0 8px;color:${C.text}`,
+  p: `font-size:15px;line-height:1.6;margin:0 0 14px;color:${C.body}`,
+  li: `font-size:14px;line-height:1.6;margin:0 0 6px;color:${C.body}`,
+  ol: `margin:0 0 14px;padding-left:20px`,
+  ul: `margin:0 0 14px;padding-left:20px`,
+  th: `text-align:left;vertical-align:top;padding:8px;border:1px solid ${C.line};background:#f9fafb;color:${C.text};font-size:13px`,
+  td: `vertical-align:top;padding:8px;border:1px solid ${C.line};color:${C.body};font-size:13px`,
+  strong: `color:${C.text}`,
+};
+
+const CLASS_STYLES: Record<string, string> = {
+  card: `background:#ffffff;border:1px solid ${C.line};border-radius:14px;padding:28px;margin:0 0 20px;color:${C.body}`,
+  btn: `display:inline-block;background:${C.red};color:#ffffff;text-decoration:none;font-weight:800;font-size:14px;letter-spacing:0.03em;padding:13px 26px;border-radius:10px;margin-top:6px`,
+  badge: `display:inline-block;background:#fee2e2;color:#b91c1c;border:1px solid #fecaca;border-radius:6px;font-size:12px;font-weight:700;padding:4px 10px;margin-bottom:14px`,
+  small: `font-size:12px;line-height:1.5;color:${C.muted};margin:0`,
+  meta: `font-size:12px;color:${C.muted};margin:0 0 16px`,
+  blank: `background:#fef3c7;color:#92400e;padding:0 3px;border-radius:3px`,
+  contract: `color:${C.body}`,
+  terms: `width:100%;border-collapse:collapse;margin:0 0 14px`,
+};
+
+/** Puts each element's style inline, keeping any style it already had (which wins). */
+function inlineStyles(html: string): string {
+  html = html.replace(/<(div|a|p|span|article|table)([^>]*?)class="([^"]+)"([^>]*)>/g, (m, tag: string, pre: string, cls: string, post: string) => {
+    const add = cls.split(/\s+/).map((k) => CLASS_STYLES[k]).filter(Boolean).join(";");
+    if (!add) return m;
+    const attrs = `${pre}${post}`;
+    const existing = /style="([^"]*)"/.exec(attrs);
+    const rest = attrs.replace(/\s*style="[^"]*"/, "");
+    return `<${tag}${rest} class="${cls}" style="${add};${existing?.[1] ?? ""}">`;
+  });
+  html = html.replace(/<(h1|h2|p|li|ol|ul|th|td|strong)(\s[^>]*)?>/g, (m, tag: string, attrs = "") => {
+    if (/class="(small|meta)"/.test(attrs)) return m; // already styled by class
+    const existing = /style="([^"]*)"/.exec(attrs);
+    const rest = attrs.replace(/\s*style="[^"]*"/, "");
+    return `<${tag}${rest} style="${STYLES[tag]};${existing?.[1] ?? ""}">`;
+  });
+  // Label/value rows become a two-column table. Done last so the generic cell styles above don't apply.
+  html = html.replace(
+    /<div class="row"><span class="label">([\s\S]*?)<\/span><span([^>]*)>([\s\S]*?)<\/span><\/div>/g,
+    (_m, label: string, attrs: string, value: string) => {
+      const extra = /style="([^"]*)"/.exec(attrs)?.[1] ?? "";
+      return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;border-bottom:1px solid ${C.line}"><tr>`
+        + `<td style="padding:10px 12px 10px 0;width:38%;vertical-align:top;color:${C.muted};font-size:14px">${label}</td>`
+        + `<td style="padding:10px 0;vertical-align:top;text-align:right;color:${C.text};font-size:14px;word-break:break-word;${extra}">${value}</td>`
+        + `</tr></table>`;
+    }
+  );
+  return html;
+}
+
 export function layout(body: string): string {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<style>
-  body{margin:0;padding:0;background:#000;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;color:#fff}
-  .wrap{max-width:560px;margin:0 auto;padding:40px 24px}
-  .logo{font-size:22px;font-weight:900;letter-spacing:-0.03em;margin-bottom:32px}
-  .logo span{color:#E8001D}
-  .card{background:#111;border:1px solid #222;border-radius:16px;padding:32px;margin-bottom:24px}
-  h1{font-size:22px;font-weight:900;margin:0 0 8px}
-  p{font-size:15px;line-height:1.6;color:rgba(255,255,255,0.75);margin:0 0 16px}
-  .btn{display:inline-block;background:#E8001D;color:#fff;text-decoration:none;font-weight:800;font-size:14px;letter-spacing:0.05em;padding:14px 28px;border-radius:10px;margin-top:8px}
-  .divider{border:none;border-top:1px solid #222;margin:24px 0}
-  .small{font-size:12px;color:rgba(255,255,255,0.3);line-height:1.5}
-  .badge{display:inline-block;background:rgba(232,0,29,0.15);color:#E8001D;border:1px solid rgba(232,0,29,0.3);border-radius:6px;font-size:12px;font-weight:700;padding:4px 10px;margin-bottom:16px}
-  .row{display:flex;justify-content:space-between;padding:10px 0;border-bottom:1px solid #1a1a1a;font-size:14px}
-  .row .label{color:rgba(255,255,255,0.4)}
-</style>
+<meta name="color-scheme" content="light"/>
+<meta name="supported-color-schemes" content="light"/>
 </head>
-<body>
-<div class="wrap">
-  <div class="logo">REEL<span>MOTION</span></div>
-  ${body}
-  <hr class="divider"/>
-  <p class="small">© 2026 ReelMotion. All rights reserved.<br/>
-  Questions? Reply to this email or visit <a href="${APP_URL}/support" style="color:#E8001D;">reelmotionapp.com/support</a></p>
-</div>
+<body style="margin:0;padding:0;background:${C.page};font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;color:${C.body}">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${C.page}"><tr><td align="center" style="padding:32px 16px">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px"><tr><td style="text-align:left">
+  <div style="font-size:22px;font-weight:900;letter-spacing:-0.03em;margin:0 0 24px;color:${C.text}">REEL<span style="color:${C.red}">MOTION</span></div>
+  ${inlineStyles(body)}
+  <p style="font-size:12px;line-height:1.5;color:${C.muted};margin:8px 0 0;border-top:1px solid ${C.line};padding-top:16px">© 2026 ReelMotion. All rights reserved.<br/>
+  Questions? Reply to this email or visit <a href="${APP_URL}/support" style="color:${C.red}">reelmotionapp.com/support</a></p>
+</td></tr></table>
+</td></tr></table>
 </body>
 </html>`;
 }
