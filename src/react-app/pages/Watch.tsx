@@ -254,13 +254,33 @@ export default function WatchPage() {
     });
   }, [user?.id, isLoaded, watchData?.video.id]);
 
+  // Tracks the continuous stretch watched since the last save, so the server can count
+  // qualified viewing exactly (seeks start a new stretch instead of counting skipped time).
+  const sessionIdRef = useRef<string>("");
+  const segmentStartRef = useRef<number | null>(null);
+  const prevTimeRef = useRef<number | null>(null);
+  useEffect(() => {
+    sessionIdRef.current = typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    segmentStartRef.current = null;
+    prevTimeRef.current = null;
+  }, [watchData?.video.id]);
+
   const handleTimeUpdate = useCallback(
     (time: number, duration: number) => {
       if (!isSignedIn || !watchData) return;
+      const prev = prevTimeRef.current;
+      if (segmentStartRef.current === null || prev === null || time < prev - 1 || time > prev + 3) {
+        segmentStartRef.current = time; // first update, a rewind, or a skip ahead
+      }
+      prevTimeRef.current = time;
       // Save at most once every 15 seconds to avoid hammering the DB
       const now = Date.now();
       if (now - lastSavedRef.current < 15_000) return;
       lastSavedRef.current = now;
+      const segmentStart = segmentStartRef.current;
+      segmentStartRef.current = time;
       // Use live duration from player; fall back to what's stored in the DB
       const dur = duration > 0 ? duration : (watchData.video.mux_duration ?? 0);
       const completed = dur > 0 && time / dur > 0.9;
@@ -272,10 +292,12 @@ export default function WatchPage() {
           last_position_seconds: time,
           completed,
           mux_duration: duration > 0 ? duration : undefined,
+          session_id: sessionIdRef.current,
+          segment_start: segmentStart,
         }),
       }).catch(() => {});
     },
-    [user, watchData]
+    [user, watchData, isSignedIn]
   );
 
   const handleShare = async () => {

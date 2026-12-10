@@ -157,6 +157,103 @@ export async function runMigrations() {
   `);
   await query(`CREATE INDEX IF NOT EXISTS watch_daily_day_idx ON watch_daily (day)`);
 
+  // ── Revenue-share ledger ──────────────────────────────────────────────────
+  // Actual tax, Stripe fee and charge for each ReelMotion payment.
+  for (const col of [
+    "tax_cents INTEGER",
+    "fee_cents INTEGER",
+    "stripe_charge_id TEXT",
+    "fee_checked_at TIMESTAMPTZ",
+  ]) {
+    await query(`ALTER TABLE payments ADD COLUMN IF NOT EXISTS ${col}`);
+  }
+  // Refunds are deducted in the month they happen (they reduce the next payout).
+  await query(`
+    CREATE TABLE IF NOT EXISTS refunds (
+      stripe_refund_id TEXT PRIMARY KEY,
+      stripe_charge_id TEXT NOT NULL,
+      stripe_invoice_id TEXT,
+      amount_cents INTEGER NOT NULL,
+      status TEXT NOT NULL,
+      refunded_at TIMESTAMPTZ NOT NULL
+    )
+  `);
+
+  // Which titles take part in the filmmaker pool, and under what agreement.
+  await query(`ALTER TABLE videos ADD COLUMN IF NOT EXISTS compensation_type TEXT`);
+  await query(`ALTER TABLE videos ADD COLUMN IF NOT EXISTS agreement_signed_at DATE`);
+  await query(`ALTER TABLE videos ADD COLUMN IF NOT EXISTS agreement_reference TEXT`);
+
+  // Qualified viewing: paying viewers only, each part of a title counted once per viewer,
+  // and only after the viewer has watched 3 minutes of it. Coverage is a 5-second bitmap.
+  await query(`
+    CREATE TABLE IF NOT EXISTS viewer_title_progress (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      video_id INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+      covered BYTEA NOT NULL DEFAULT ''::bytea,
+      covered_seconds REAL NOT NULL DEFAULT 0,
+      qualified BOOLEAN NOT NULL DEFAULT false,
+      last_session_id TEXT,
+      last_save_at TIMESTAMPTZ,
+      PRIMARY KEY (user_id, video_id)
+    )
+  `);
+  await query(`
+    CREATE TABLE IF NOT EXISTS qualified_watch_daily (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      video_id INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+      day DATE NOT NULL,
+      seconds REAL NOT NULL DEFAULT 0,
+      source TEXT NOT NULL DEFAULT 'tracked',
+      PRIMARY KEY (user_id, video_id, day, source)
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS qualified_watch_daily_day_idx ON qualified_watch_daily (day)`);
+
+  // Monthly close: the reviewed, finalized calculation and its history.
+  await query(`
+    CREATE TABLE IF NOT EXISTS revenue_periods (
+      period TEXT PRIMARY KEY,
+      status TEXT NOT NULL DEFAULT 'open',
+      snapshot JSONB,
+      finalized_at TIMESTAMPTZ,
+      finalized_by TEXT,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  await query(`
+    CREATE TABLE IF NOT EXISTS revenue_period_events (
+      id SERIAL PRIMARY KEY,
+      period TEXT NOT NULL,
+      action TEXT NOT NULL,
+      actor TEXT,
+      details JSONB,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+
+  // One-time estimate of qualified viewing from Dec 4 tracking, before session tracking existed:
+  // paying viewers, titles with 3+ minutes, capped at the title's length (rewatches can't be told apart).
+  await query(`CREATE TABLE IF NOT EXISTS app_flags (name TEXT PRIMARY KEY, set_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
+  const firstRun = await query(
+    "INSERT INTO app_flags (name) VALUES ('qualified_watch_backfill') ON CONFLICT DO NOTHING RETURNING name"
+  );
+  if (firstRun.rows.length) await query(`
+    INSERT INTO qualified_watch_daily (user_id, video_id, day, seconds, source)
+    SELECT w.user_id, w.video_id, w.day,
+      w.seconds * LEAST(1, COALESCE(NULLIF(v.mux_duration, 0), t.total) / NULLIF(t.total, 0)),
+      'estimated'
+    FROM watch_daily w
+    JOIN (SELECT user_id, video_id, SUM(seconds) AS total FROM watch_daily GROUP BY user_id, video_id) t
+      ON t.user_id = w.user_id AND t.video_id = w.video_id
+    JOIN videos v ON v.id = w.video_id
+    JOIN users u ON u.id = w.user_id
+    WHERE t.total >= 180
+      AND u.role NOT IN ('admin', 'creator')
+      AND (EXISTS (SELECT 1 FROM payments p WHERE p.user_id = w.user_id)
+           OR EXISTS (SELECT 1 FROM subscriptions s WHERE s.user_id = w.user_id AND s.status = 'active'))
+  `);
+
   // Accounts are hard-deleted, so keep a record of who left and when.
   await query(`
     CREATE TABLE IF NOT EXISTS account_deletions (

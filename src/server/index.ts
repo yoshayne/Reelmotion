@@ -61,6 +61,8 @@ import { subscriptionGrantsAccess, userHasAccess, getOptionalUser, HAD_SERVICE_S
 import { listCampaigns, sendTestCampaign, sendCampaign, verifyUnsubscribeToken } from "./campaigns.js";
 import { overview, details, parseRange, DETAIL_METRICS, type DetailMetric } from "./analytics.js";
 import { computeCatalog, parsePeriod } from "./royalties.js";
+import { recordQualifiedViewing } from "./viewing.js";
+import { enrichPayments, invoiceTaxCents, syncRecentRefunds, syncRefundsForCharge } from "./ledger.js";
 import { isReelmotionEvent, isReelmotionInvoice, isReelmotionSubscription } from "./stripeScope.js";
 import { uploadFile, getPublicUrl, getSignedDownloadUrl, listFiles, logStorageError, STORAGE_VERSION } from "./storage.js";
 import { getCached, invalidateCache, redis } from "./redis.js";
@@ -450,11 +452,11 @@ async function recordPayment(inv: Stripe.Invoice) {
   const paidAtSec = inv.status_transitions?.paid_at ?? inv.created;
   await query(
     `INSERT INTO payments (stripe_invoice_id, stripe_subscription_id, user_id, customer_email, amount_cents,
-       currency, billing_reason, is_trial_conversion, paid_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       currency, billing_reason, is_trial_conversion, paid_at, tax_cents)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
      ON CONFLICT (stripe_invoice_id) DO NOTHING`,
     [inv.id, subId, userId, email, inv.amount_paid, inv.currency ?? "usd", inv.billing_reason ?? null,
-      isConversion, new Date(paidAtSec * 1000).toISOString()]
+      isConversion, new Date(paidAtSec * 1000).toISOString(), invoiceTaxCents(inv)]
   );
 }
 
@@ -483,11 +485,20 @@ async function syncStripePayments() {
     }
   }
   const after = await query<{ n: number }>("SELECT COUNT(*)::int AS n FROM payments");
+  // Actual Stripe fees, tax and refunds for the revenue-share ledger.
+  const fees = await enrichPayments().catch((err) => ({ checked: 0, enriched: 0, errors: [String(err)] }));
+  const refundsChecked = await syncRecentRefunds().catch((err) => {
+    errors.push(`refunds: ${err instanceof Error ? err.message : String(err)}`);
+    return 0;
+  });
+  errors.push(...fees.errors);
   const result = {
     checked: invoices.length,
     otherBusiness,
     newlyRecorded: after.rows[0].n - before.rows[0].n,
     totalRecorded: after.rows[0].n,
+    feesRecorded: fees.enriched,
+    refundsChecked,
     errors,
   };
   console.log(`[stripe-sync] payments: checked ${result.checked}, new ${result.newlyRecorded}, errors ${errors.length}`);
@@ -689,6 +700,9 @@ app.post("/api/billing/stripe-webhook", async (c) => {
 
       case "charge.refunded": {
         const charge = event.data.object as Stripe.Charge;
+        // Record the refund for the ledger; it is deducted in the month it happened.
+        await enrichPayments(25);
+        await syncRefundsForCharge(charge.id);
         const userEmail = charge.billing_details?.email ?? (charge.customer ? await emailForStripeCustomer(charge.customer) : null);
         email.notifyAdmin(`Refund issued: ${userEmail ?? "customer"}`, "REFUND", "Refund issued", [
           ["Email", userEmail],
@@ -1296,7 +1310,21 @@ app.post("/api/playback-history", clerkAuth, async (c) => {
     last_position_seconds: number;
     completed?: boolean;
     mux_duration?: number;
+    session_id?: string;
+    segment_start?: number;
   }>();
+
+  // Qualified viewing for the filmmaker revenue pool (paying viewers, 3-minute minimum, no rewatches).
+  if (typeof body.session_id === "string" && typeof body.segment_start === "number") {
+    await recordQualifiedViewing({
+      userId: user.id,
+      videoId: Number(body.video_id),
+      sessionId: body.session_id.slice(0, 64),
+      segmentStart: body.segment_start,
+      segmentEnd: Number(body.last_position_seconds),
+      durationSeconds: body.mux_duration,
+    }).catch((err) => console.error("qualified viewing record failed:", err));
+  }
 
   // Count real viewing time: forward progress since the previous save, if that save was recent.
   // Seeks and resumed sessions add nothing; the player saves about every 15 seconds.
