@@ -2713,15 +2713,39 @@ app.get("/api/admin/analytics/acquisition", clerkAuth, adminAuth, async (c) => {
       LIMIT 20
     `),
     // Subscription funnel: signups → subscription attempts → conversions
+    // Each person who started checkout falls in exactly one bucket: became a member (trial or paid),
+    // still in checkout (last attempt under an hour ago), or abandoned. Staff and sample accounts are excluded.
     query<{
-      total_users: string; attempted: string; converted: string; abandoned: string;
+      total_users: string; attempted: string; converted: string; converted_trial: string; converted_paid: string;
+      in_progress: string; abandoned: string;
     }>(`
+      WITH real_users AS (
+        SELECT id FROM users WHERE role NOT IN ('admin', 'creator') AND clerk_user_id NOT LIKE 'seed_viewer_%'
+      ),
+      attempters AS (
+        SELECT a.user_id, MAX(a.checkout_started_at) AS last_attempt
+        FROM subscription_attempts a JOIN real_users r ON r.id = a.user_id
+        GROUP BY a.user_id
+      ),
+      classified AS (
+        SELECT at.user_id,
+          CASE
+            WHEN EXISTS (SELECT 1 FROM subscriptions s WHERE s.user_id = at.user_id AND s.${HAD_SERVICE_SQL}) THEN 'converted'
+            WHEN at.last_attempt > NOW() - INTERVAL '1 hour' THEN 'in_progress'
+            ELSE 'abandoned'
+          END AS bucket,
+          EXISTS (SELECT 1 FROM payments p WHERE p.user_id = at.user_id) AS has_paid
+        FROM attempters at
+      )
       SELECT
-        (SELECT COUNT(*)::text FROM users) AS total_users,
-        (SELECT COUNT(DISTINCT user_id)::text FROM subscription_attempts WHERE user_id IS NOT NULL) AS attempted,
-        (SELECT COUNT(*)::text FROM subscriptions WHERE status = 'active') AS converted,
-        (SELECT COUNT(DISTINCT user_id)::text FROM subscription_attempts
-         WHERE status = 'abandoned' AND user_id IS NOT NULL) AS abandoned
+        (SELECT COUNT(*) FROM real_users)::text AS total_users,
+        COUNT(*)::text AS attempted,
+        COUNT(*) FILTER (WHERE bucket = 'converted')::text AS converted,
+        COUNT(*) FILTER (WHERE bucket = 'converted' AND NOT has_paid)::text AS converted_trial,
+        COUNT(*) FILTER (WHERE bucket = 'converted' AND has_paid)::text AS converted_paid,
+        COUNT(*) FILTER (WHERE bucket = 'in_progress')::text AS in_progress,
+        COUNT(*) FILTER (WHERE bucket = 'abandoned')::text AS abandoned
+      FROM classified
     `),
   ]);
 
@@ -2730,6 +2754,7 @@ app.get("/api/admin/analytics/acquisition", clerkAuth, adminAuth, async (c) => {
   const attempted = Number(f.attempted);
   const converted = Number(f.converted);
   const abandoned = Number(f.abandoned);
+  const inProgress = Number(f.in_progress);
 
   return c.json({
     convertingContent: converters.rows.map(r => ({
@@ -2759,6 +2784,9 @@ app.get("/api/admin/analytics/acquisition", clerkAuth, adminAuth, async (c) => {
       totalUsers,
       attempted,
       converted,
+      convertedTrial: Number(f.converted_trial),
+      convertedPaid: Number(f.converted_paid),
+      inProgress,
       abandoned,
       signupToAttemptRate: totalUsers > 0 ? Math.round((attempted / totalUsers) * 1000) / 10 : 0,
       attemptToConvertRate: attempted > 0 ? Math.round((converted / attempted) * 1000) / 10 : 0,

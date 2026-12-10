@@ -34,6 +34,9 @@ interface Funnel {
   totalUsers: number;
   attempted: number;
   converted: number;
+  convertedTrial: number;
+  convertedPaid: number;
+  inProgress: number;
   abandoned: number;
   signupToAttemptRate: number;
   attemptToConvertRate: number;
@@ -259,7 +262,7 @@ export default function AdminAcquisitionAnalytics() {
               <h2 className="font-bold mb-6">Subscription Funnel</h2>
               <div className="bg-gray-900/50 border border-gray-800 rounded-xl p-6">
                 <FunnelStep
-                  label="Total Accounts Created"
+                  label="Accounts (excluding staff and samples)"
                   value={data.funnel.totalUsers}
                   color="#6b7280"
                 />
@@ -267,25 +270,30 @@ export default function AdminAcquisitionAnalytics() {
                   label="Started Checkout"
                   value={data.funnel.attempted}
                   rate={data.funnel.signupToAttemptRate}
-                  rateLabel="of signups"
+                  rateLabel="of accounts"
                   color="#3b82f6"
+                />
+                <FunnelStep
+                  label={`Became Members (${data.funnel.convertedPaid} paid · ${data.funnel.convertedTrial} on trial)`}
+                  value={data.funnel.converted}
+                  rate={data.funnel.attemptToConvertRate}
+                  rateLabel="of checkouts"
+                  color="#16a34a"
                 />
                 <FunnelStep
                   label="Abandoned Checkout"
                   value={data.funnel.abandoned}
                   rate={data.funnel.abandonRate}
-                  rateLabel="abandon rate"
+                  rateLabel="of checkouts"
                   color="#f59e0b"
-                />
-                <FunnelStep
-                  label="Active Subscribers"
-                  value={data.funnel.converted}
-                  rate={data.funnel.attemptToConvertRate}
-                  rateLabel="checkout-to-paid"
-                  color="#16a34a"
                   isLast
                 />
               </div>
+              <p className="text-xs text-gray-500 mt-3">
+                Everyone who started checkout is counted once: became a member ({data.funnel.converted}) + abandoned ({data.funnel.abandoned})
+                {data.funnel.inProgress > 0 ? ` + still checking out in the last hour (${data.funnel.inProgress})` : ""} = {data.funnel.attempted}.
+                People who joined through a Stripe payment link without starting the app's checkout aren't in this funnel.
+              </p>
             </div>
 
             <div className="space-y-4">
@@ -299,15 +307,15 @@ export default function AdminAcquisitionAnalytics() {
                   color: "#3b82f6",
                 },
                 {
-                  label: "Checkout → Paid",
+                  label: "Checkout → Member",
                   value: data.funnel.attemptToConvertRate,
-                  desc: "Checkout attempts that became active subs",
+                  desc: "People who started checkout and became a member (paid or trial)",
                   color: "#16a34a",
                 },
                 {
                   label: "Checkout Abandon Rate",
                   value: data.funnel.abandonRate,
-                  desc: "Started checkout but did not complete",
+                  desc: "Started checkout, didn't become a member, no activity for over an hour",
                   color: "#f59e0b",
                 },
               ].map(({ label, value, desc, color }) => (
