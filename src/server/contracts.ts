@@ -2,7 +2,7 @@ import crypto from "crypto";
 import { query } from "./db.js";
 
 // Bump when the agreement wording changes; signed contracts keep the exact HTML they signed.
-export const CONTRACT_TEMPLATE_VERSION = "catalog-license-2026-12-10";
+export const CONTRACT_TEMPLATE_VERSION = "catalog-license-2026-12-11";
 export const INVITE_DAYS = 14;
 
 export interface ContractRow {
@@ -131,7 +131,7 @@ ${row("Licensed Catalog", "All titles Licensor delivers or makes available to Re
 <li><strong>No viewing.</strong> If no Eligible Title has Qualified Viewing Time in an Accounting Period, no revenue share is earned for that period.</li>
 <li><strong>Rounding.</strong> Amounts are calculated in U.S. cents. Any cent left over from rounding is retained by ReelMotion.</li>
 <li><strong>Statements.</strong> Within thirty (30) days after each Accounting Period closes, ReelMotion will provide a statement showing, for each Licensed Title: its Qualified Viewing Time, total Qualified Viewing Time of all Eligible Titles, its percentage share, Net Subscription Revenue (with taxes, fees and refunds itemized), Title Revenue, the Licensor payment, and any adjustments. Statements will not disclose other licensors' private information.</li>
-<li><strong>Payment.</strong> ReelMotion will pay the amount shown on each statement within fifteen (15) days of issuing it, by ${esc(c.payment_method)} to the account Licensor designates through ReelMotion's payout provider. Amounts under ${minPayout} carry forward to the next statement.</li>
+<li><strong>Payment.</strong> ReelMotion will pay the amount shown on each statement within fifteen (15) days of issuing it, by ${esc(c.payment_method)} to the account Licensor designates in writing. Amounts under ${minPayout} carry forward to the next statement.</li>
 <li><strong>Tax forms.</strong> Licensor will provide a completed IRS Form W-9 (or W-8, if applicable) before the first payment. ReelMotion may withhold amounts required by law.</li>
 <li><strong>Audit.</strong> Once per calendar year, with thirty (30) days' written notice, Licensor may have its accountant review ReelMotion's records supporting statements from the prior twenty-four (24) months, at Licensor's expense.</li>
 </ol>

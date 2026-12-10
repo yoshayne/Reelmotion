@@ -804,23 +804,17 @@ export async function runMigrations() {
     )
   `);
 
-  // Payouts through Trolley. Bank details and tax forms live only at Trolley; we keep its recipient id and status.
-  for (const col of ["trolley_recipient_id TEXT", "trolley_status TEXT", "trolley_status_checked_at TIMESTAMPTZ"]) {
-    await query(`ALTER TABLE licensors ADD COLUMN IF NOT EXISTS ${col}`);
-  }
+  // Payouts are sent manually from Relay and recorded here (transfer reference, date, who recorded it).
   await query(`
     CREATE TABLE IF NOT EXISTS payout_batches (
       id SERIAL PRIMARY KEY,
       status TEXT NOT NULL DEFAULT 'pending_review',
-      trolley_batch_id TEXT,
       total_cents INTEGER NOT NULL DEFAULT 0,
       created_by TEXT,
       sent_by TEXT,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       sent_at TIMESTAMPTZ,
-      completed_at TIMESTAMPTZ,
-      last_synced_at TIMESTAMPTZ,
-      error TEXT
+      completed_at TIMESTAMPTZ
     )
   `);
   await query(`
@@ -832,14 +826,17 @@ export async function runMigrations() {
       statement_ids INTEGER[] NOT NULL,
       periods TEXT[] NOT NULL,
       status TEXT NOT NULL DEFAULT 'pending_review',
-      trolley_payment_id TEXT,
-      trolley_status TEXT,
+      reference TEXT,
+      paid_by TEXT,
       failure_reason TEXT,
       paid_at TIMESTAMPTZ,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `);
+  // The tables were first created with Trolley fields; add the manual-payment fields where they already exist.
+  await query(`ALTER TABLE payouts ADD COLUMN IF NOT EXISTS reference TEXT`);
+  await query(`ALTER TABLE payouts ADD COLUMN IF NOT EXISTS paid_by TEXT`);
 
   console.log("DB migrations complete.");
 }

@@ -1,127 +1,139 @@
 import { useCallback, useEffect, useState } from "react";
 import { apiFetch } from "@/react-app/utils/api";
-import { AlertTriangle, RefreshCw, Send } from "lucide-react";
 
 interface Payee {
-  licensor_id: number; company_name: string; contact_email: string; trolley_status: string | null;
+  licensor_id: number; company_name: string; contact_email: string; payment_method: string;
   balance_cents: number; minimum_payout_cents: number; statements: number; periods: string[]; ready: boolean; blocker: string | null;
 }
 interface BatchPayout {
-  id: number; licensor_id: number; company_name: string; amount_cents: number; periods: string[];
-  status: string; trolley_status: string | null; failure_reason: string | null; paid_at: string | null;
+  id: number; licensor_id: number; company_name: string; contact_email: string; amount_cents: number; periods: string[];
+  status: "pending_review" | "paid" | "failed"; reference: string | null; failure_reason: string | null; paid_at: string | null; paid_by: string | null;
 }
 interface Batch {
-  id: number; status: "pending_review" | "processing" | "complete" | "error"; total_cents: number; trolley_batch_id: string | null;
-  created_by: string | null; sent_by: string | null; created_at: string; sent_at: string | null; completed_at: string | null;
-  last_synced_at: string | null; error: string | null; payouts: BatchPayout[];
+  id: number; status: "pending_review" | "processing" | "complete"; total_cents: number;
+  created_by: string | null; created_at: string; completed_at: string | null; payouts: BatchPayout[];
 }
 
 const money = (c: number) => `$${(c / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-const when = (v: string | null) => (v ? new Date(v).toLocaleString() : "—");
-const BATCH_STATUS: Record<Batch["status"], { text: string; cls: string }> = {
-  pending_review: { text: "Awaiting approval", cls: "bg-yellow-600/20 text-yellow-300" },
-  processing: { text: "Processing at Trolley", cls: "bg-blue-600/20 text-blue-300" },
-  complete: { text: "Complete", cls: "bg-emerald-600/20 text-emerald-400" },
-  error: { text: "Error, not sent", cls: "bg-red-900/40 text-red-300" },
-};
+const day = (v: string | null) => (v ? new Date(v).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" }) : "—");
+const today = () => new Date().toISOString().slice(0, 10);
+const input = "bg-gray-900 border border-gray-700 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:border-red-600";
 
-function BatchCard({ batch, onChanged }: { batch: Batch; onChanged: () => void }) {
-  const [confirming, setConfirming] = useState(false);
+// One payout line: send the transfer in Relay, then record it here.
+function PayoutRow({ p, onChanged }: { p: BatchPayout; onChanged: () => void }) {
+  const [mode, setMode] = useState<null | "paid" | "failed">(null);
+  const [reference, setReference] = useState("");
+  const [paidOn, setPaidOn] = useState(today);
+  const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
-  const act = async (action: "send" | "sync" | "cancel") => {
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
     setBusy(true);
-    setMessage(null);
+    setError(null);
     try {
-      const r = await apiFetch(`/api/admin/payouts/batches/${batch.id}/${action}`, { method: "POST" });
+      const r = await apiFetch(`/api/admin/payouts/${p.id}/${mode}`, {
+        method: "POST",
+        body: JSON.stringify(mode === "paid" ? { reference, paid_on: paidOn } : { reason }),
+      });
       const b = (await r.json()) as { error?: string };
       if (!r.ok) throw new Error(b.error ?? "That didn't work.");
-      setMessage(action === "send" ? "Sent to Trolley. Licensors were emailed." : action === "sync" ? "Statuses updated from Trolley." : "Batch canceled.");
-      setConfirming(false);
+      setMode(null);
       onChanged();
-    } catch (e) {
-      setMessage(e instanceof Error ? e.message : "That didn't work.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "That didn't work.");
     } finally {
       setBusy(false);
     }
   };
 
-  const s = BATCH_STATUS[batch.status];
   return (
-    <div className="rounded-xl border border-gray-800 bg-gray-900/50 p-4 space-y-3">
+    <li className="py-3 space-y-2">
+      <div className="flex flex-wrap items-center gap-3 text-sm">
+        <span className="flex-1 min-w-[12rem]">
+          <span className="font-medium">{p.company_name}</span>
+          <span className="block text-xs text-gray-500">{p.contact_email} · {p.periods.join(", ")}</span>
+        </span>
+        <span className="font-bold">{money(p.amount_cents)}</span>
+        {p.status === "paid" && <span className="text-xs text-emerald-400">Paid {day(p.paid_at)} · ref {p.reference}</span>}
+        {p.status === "failed" && <span className="text-xs text-red-300">Failed: {p.failure_reason}</span>}
+        {p.status === "pending_review" && !mode && (
+          <span className="flex gap-2">
+            <button onClick={() => setMode("paid")} className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-xs font-bold">Mark paid</button>
+            <button onClick={() => setMode("failed")} className="px-3 py-1.5 rounded-lg border border-gray-700 text-xs">Mark failed</button>
+          </span>
+        )}
+        {p.status === "paid" && !mode && (
+          <button onClick={() => setMode("failed")} className="text-xs text-gray-500 hover:text-red-300">Undo (mark failed)</button>
+        )}
+      </div>
+      {mode && (
+        <form onSubmit={submit} className="flex flex-wrap items-center gap-2 rounded-lg bg-gray-950 border border-gray-800 p-2">
+          {mode === "paid" ? (
+            <>
+              <input required value={reference} onChange={(e) => setReference(e.target.value)} placeholder="Relay transfer reference" aria-label="Relay transfer reference" className={`${input} flex-1 min-w-[10rem]`} />
+              <input required type="date" value={paidOn} onChange={(e) => setPaidOn(e.target.value)} aria-label="Date sent" className={input} />
+            </>
+          ) : (
+            <input required value={reason} onChange={(e) => setReason(e.target.value)} placeholder="What happened (e.g. returned: account closed)" aria-label="Failure reason" className={`${input} flex-1 min-w-[12rem]`} />
+          )}
+          <button type="submit" disabled={busy} className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-xs font-bold disabled:opacity-50">
+            {busy ? "Saving…" : mode === "paid" ? "Record payment" : "Mark failed"}
+          </button>
+          <button type="button" onClick={() => setMode(null)} className="px-3 py-1.5 rounded-lg border border-gray-700 text-xs">Cancel</button>
+          {error && <span className="text-xs text-red-400 w-full">{error}</span>}
+        </form>
+      )}
+    </li>
+  );
+}
+
+function BatchCard({ batch, onChanged }: { batch: Batch; onChanged: () => void }) {
+  const [confirmCancel, setConfirmCancel] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const waiting = batch.payouts.filter((p) => p.status === "pending_review");
+  const anyPaid = batch.payouts.some((p) => p.status === "paid");
+
+  const cancel = async () => {
+    const r = await apiFetch(`/api/admin/payouts/batches/${batch.id}/cancel`, { method: "POST" });
+    const b = (await r.json()) as { error?: string };
+    if (!r.ok) return setMessage(b.error ?? "Couldn't cancel.");
+    onChanged();
+  };
+
+  return (
+    <div className="rounded-xl border border-gray-800 bg-gray-900/50 p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <p className="font-bold">Batch #{batch.id} · {money(batch.total_cents)}</p>
-          <p className="text-xs text-gray-500">
-            Created {when(batch.created_at)} by {batch.created_by ?? "admin"}
-            {batch.sent_at ? ` · sent ${when(batch.sent_at)} by ${batch.sent_by ?? "admin"}` : ""}
-            {batch.last_synced_at ? ` · checked ${when(batch.last_synced_at)}` : ""}
-          </p>
+          <p className="text-xs text-gray-500">Created {day(batch.created_at)} by {batch.created_by ?? "admin"}</p>
         </div>
-        <span className={`text-xs px-2.5 py-1 rounded-full font-bold ${s.cls}`}>{s.text}</span>
+        <span className={`text-xs px-2.5 py-1 rounded-full font-bold ${waiting.length ? "bg-yellow-600/20 text-yellow-300" : "bg-emerald-600/20 text-emerald-400"}`}>
+          {waiting.length ? `${waiting.length} to pay` : "Complete"}
+        </span>
       </div>
-      {batch.error && <p className="text-sm text-red-300 flex gap-2"><AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />{batch.error}</p>}
-
-      <div className="overflow-x-auto rounded-lg border border-gray-800">
-        <table className="w-full text-sm">
-          <thead className="bg-gray-950 text-left text-gray-500">
-            <tr>
-              <th className="px-3 py-2 font-medium">Licensor</th>
-              <th className="px-3 py-2 font-medium">Months</th>
-              <th className="px-3 py-2 font-medium text-right">Amount</th>
-              <th className="px-3 py-2 font-medium">Status</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-gray-900">
-            {batch.payouts.map((p) => (
-              <tr key={p.id}>
-                <td className="px-3 py-2">{p.company_name}</td>
-                <td className="px-3 py-2 text-gray-400">{p.periods.join(", ")}</td>
-                <td className="px-3 py-2 text-right">{money(p.amount_cents)}</td>
-                <td className="px-3 py-2">
-                  <span className="capitalize">{p.status.replace("_", " ")}</span>
-                  {p.trolley_status && p.trolley_status !== p.status && <span className="text-gray-500"> · Trolley: {p.trolley_status}</span>}
-                  {p.failure_reason && <span className="block text-xs text-red-300">{p.failure_reason}</span>}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-2">
-        {(batch.status === "pending_review" || batch.status === "error") && (
-          confirming ? (
-            <>
-              <span className="text-sm text-yellow-300">Send {money(batch.total_cents)} to {batch.payouts.length} licensor{batch.payouts.length === 1 ? "" : "s"} now? Money leaves your Trolley balance.</span>
-              <button onClick={() => act("send")} disabled={busy} className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-sm font-bold disabled:opacity-50">
-                {busy ? "Sending…" : "Yes, approve and send"}
-              </button>
-              <button onClick={() => setConfirming(false)} className="px-4 py-2 rounded-lg border border-gray-700 text-sm">Cancel</button>
-            </>
-          ) : (
-            <button onClick={() => setConfirming(true)} className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-sm font-bold">
-              <Send className="w-4 h-4" /> {batch.status === "error" ? "Retry sending" : "Approve and send"}
-            </button>
-          )
-        )}
-        {batch.status === "pending_review" && !batch.trolley_batch_id && !confirming && (
-          <button onClick={() => act("cancel")} disabled={busy} className="px-4 py-2 rounded-lg border border-gray-700 text-sm">Cancel batch</button>
-        )}
-        {(batch.status === "processing" || batch.status === "complete") && (
-          <button onClick={() => act("sync")} disabled={busy} className="flex items-center gap-1.5 px-4 py-2 rounded-lg border border-gray-700 text-sm">
-            <RefreshCw className={`w-4 h-4 ${busy ? "animate-spin" : ""}`} /> Check status
-          </button>
-        )}
-      </div>
-      {message && <p className="text-sm text-gray-300">{message}</p>}
+      <ul className="divide-y divide-gray-800 mt-2">
+        {batch.payouts.map((p) => <PayoutRow key={p.id} p={p} onChanged={onChanged} />)}
+      </ul>
+      {!anyPaid && (
+        confirmCancel ? (
+          <div className="flex items-center gap-2 mt-2 text-sm">
+            <span className="text-yellow-300">Cancel this batch? Its statements go back to owed.</span>
+            <button onClick={cancel} className="px-3 py-1.5 rounded-lg bg-red-700 text-xs font-bold">Yes, cancel</button>
+            <button onClick={() => setConfirmCancel(false)} className="px-3 py-1.5 rounded-lg border border-gray-700 text-xs">Keep</button>
+          </div>
+        ) : (
+          <button onClick={() => setConfirmCancel(true)} className="mt-2 text-xs text-gray-500 hover:text-white">Cancel batch</button>
+        )
+      )}
+      {message && <p className="text-sm text-red-300 mt-2">{message}</p>}
     </div>
   );
 }
 
 export default function RoyaltyPayouts() {
-  const [data, setData] = useState<{ configured: boolean; payees: Payee[]; batches: Batch[] } | null>(null);
+  const [data, setData] = useState<{ payees: Payee[]; batches: Batch[] } | null>(null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -131,11 +143,6 @@ export default function RoyaltyPayouts() {
   }, []);
   useEffect(load, [load]);
 
-  const refreshRecipient = async (id: number) => {
-    await apiFetch(`/api/admin/payouts/recipients/${id}/refresh`, { method: "POST" });
-    load();
-  };
-
   const createBatch = async () => {
     setBusy(true);
     setMessage(null);
@@ -144,7 +151,7 @@ export default function RoyaltyPayouts() {
       const b = (await r.json()) as { batchId?: number | null; skipped?: string[]; error?: string };
       if (!r.ok) throw new Error(b.error ?? "Couldn't create the batch.");
       setMessage(b.batchId
-        ? `Batch #${b.batchId} created. Review it below, then approve and send.${b.skipped?.length ? ` Skipped: ${b.skipped.join("; ")}` : ""}`
+        ? `Batch #${b.batchId} created. Send each transfer in Relay, then record it below.${b.skipped?.length ? ` Skipped: ${b.skipped.join("; ")}` : ""}`
         : `Nothing to pay. ${b.skipped?.join("; ") ?? ""}`);
       setSelected(new Set());
       load();
@@ -163,15 +170,10 @@ export default function RoyaltyPayouts() {
       <div>
         <h2 className="font-bold">Payouts</h2>
         <p className="text-xs text-gray-500 mt-0.5 max-w-xl">
-          Pay licensors what finalized statements say they're owed, through Trolley. Licensors add bank details and tax forms in their portal; ReelMotion never stores them.
+          What licensors are owed from finalized statements. Create a batch, send each transfer from Relay, then record its reference here.
+          Recording a payment marks its statements paid and emails the licensor.
         </p>
       </div>
-      {!data.configured && (
-        <p className="text-sm text-yellow-300 flex gap-2 rounded-xl border border-yellow-600/40 bg-yellow-600/5 p-3">
-          <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
-          Trolley isn't connected yet. Add TROLLEY_ACCESS_KEY and TROLLEY_SECRET_KEY in Railway (use sandbox keys first to test). Until then licensors can't set up payouts and batches can't be sent.
-        </p>
-      )}
 
       <section className="space-y-2">
         <h3 className="text-sm font-bold">Owed to licensors</h3>
@@ -186,7 +188,7 @@ export default function RoyaltyPayouts() {
                   <th className="px-3 py-2 font-medium">Licensor</th>
                   <th className="px-3 py-2 font-medium text-right">Owed</th>
                   <th className="px-3 py-2 font-medium">Months</th>
-                  <th className="px-3 py-2 font-medium">Payout setup</th>
+                  <th className="px-3 py-2 font-medium">Status</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-900">
@@ -196,15 +198,10 @@ export default function RoyaltyPayouts() {
                       <input type="checkbox" disabled={!p.ready} checked={selected.has(p.licensor_id)} aria-label={`Select ${p.company_name}`}
                         onChange={(e) => setSelected((s) => { const n = new Set(s); if (e.target.checked) n.add(p.licensor_id); else n.delete(p.licensor_id); return n; })} />
                     </td>
-                    <td className="px-3 py-2">{p.company_name}<span className="block text-xs text-gray-500">{p.contact_email}</span></td>
+                    <td className="px-3 py-2">{p.company_name}<span className="block text-xs text-gray-500">{p.contact_email} · {p.payment_method}</span></td>
                     <td className="px-3 py-2 text-right font-bold">{money(p.balance_cents)}<span className="block text-xs font-normal text-gray-500">min {money(p.minimum_payout_cents)}</span></td>
                     <td className="px-3 py-2 text-gray-400">{p.periods.join(", ")}</td>
-                    <td className="px-3 py-2">
-                      {p.ready ? <span className="text-emerald-400">Ready</span> : <span className="text-gray-400">{p.blocker}</span>}
-                      {p.trolley_status && data.configured && (
-                        <button onClick={() => refreshRecipient(p.licensor_id)} className="ml-2 text-xs text-gray-500 hover:text-white">Refresh</button>
-                      )}
-                    </td>
+                    <td className="px-3 py-2">{p.ready ? <span className="text-emerald-400">Ready to pay</span> : <span className="text-gray-400">{p.blocker}</span>}</td>
                   </tr>
                 ))}
               </tbody>

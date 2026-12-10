@@ -1,63 +1,23 @@
 import { pool, query } from "./db.js";
 import * as email from "./email.js";
-import * as trolley from "./trolley.js";
 
+// Payouts are sent manually from ReelMotion's Relay account and recorded here.
 const APP_URL = process.env.APP_URL ?? "https://reelmotionapp.com";
 
 // Payout statuses that hold their statements (so they can't be paid twice).
-const HOLDING = ["pending_review", "processing", "paid"];
+const HOLDING = ["pending_review", "paid"];
 
-const referenceId = (licensorId: number) => `reelmotion-licensor-${licensorId}`;
 const money = (c: number) => `$${(c / 100).toFixed(2)}`;
-
-interface LicensorPayee {
-  id: number; company_name: string; contact_email: string; rights_holder_id: number | null;
-  trolley_recipient_id: string | null; trolley_status: string | null; minimum_payout_cents: number | null;
-}
-
-async function loadLicensor(id: number): Promise<LicensorPayee | null> {
-  const r = await query<LicensorPayee>(
-    `SELECT l.id, l.company_name, l.contact_email, l.rights_holder_id, l.trolley_recipient_id, l.trolley_status,
-       (SELECT c.minimum_payout_cents FROM licensing_contracts c WHERE c.licensor_id = l.id AND c.status = 'signed'
-        ORDER BY c.signed_at DESC LIMIT 1) AS minimum_payout_cents
-     FROM licensors l WHERE l.id = $1`,
-    [id]
-  );
-  return r.rows[0] ?? null;
-}
-
-/** Creates the licensor's Trolley recipient if needed and returns it. */
-export async function ensureRecipient(licensorId: number): Promise<{ recipientId: string; status: string }> {
-  const l = await loadLicensor(licensorId);
-  if (!l) throw new Error("Licensor not found");
-  if (l.trolley_recipient_id) return { recipientId: l.trolley_recipient_id, status: l.trolley_status ?? "incomplete" };
-  const rec = await trolley.createRecipient({ companyName: l.company_name, email: l.contact_email, referenceId: referenceId(l.id) });
-  await query(
-    "UPDATE licensors SET trolley_recipient_id = $2, trolley_status = $3, trolley_status_checked_at = NOW() WHERE id = $1",
-    [l.id, rec.id, rec.status ?? "incomplete"]
-  );
-  return { recipientId: rec.id, status: rec.status ?? "incomplete" };
-}
-
-export async function refreshRecipient(licensorId: number): Promise<string | null> {
-  const l = await loadLicensor(licensorId);
-  if (!l?.trolley_recipient_id) return null;
-  const rec = await trolley.getRecipient(l.trolley_recipient_id);
-  await query("UPDATE licensors SET trolley_status = $2, trolley_status_checked_at = NOW() WHERE id = $1", [l.id, rec.status]);
-  return rec.status;
-}
-
-export function payoutWidgetUrl(l: { id: number; contact_email: string }) {
-  return trolley.widgetUrl({ email: l.contact_email, referenceId: referenceId(l.id) });
-}
 
 /** What each licensor is owed from finalized statements that aren't already in a payout. */
 export async function payeeBalances() {
   const r = await query<{
-    licensor_id: number; company_name: string; contact_email: string; trolley_status: string | null;
-    trolley_recipient_id: string | null; minimum_payout_cents: number | null; balance_cents: string; statements: string; periods: string[] | null;
+    licensor_id: number; company_name: string; contact_email: string; payment_method: string | null;
+    minimum_payout_cents: number | null; balance_cents: string; statements: string; periods: string[] | null;
   }>(`
-    SELECT l.id AS licensor_id, l.company_name, l.contact_email, l.trolley_status, l.trolley_recipient_id,
+    SELECT l.id AS licensor_id, l.company_name, l.contact_email,
+      (SELECT c.payment_method FROM licensing_contracts c WHERE c.licensor_id = l.id AND c.status = 'signed'
+       ORDER BY c.signed_at DESC LIMIT 1) AS payment_method,
       (SELECT c.minimum_payout_cents FROM licensing_contracts c WHERE c.licensor_id = l.id AND c.status = 'signed'
        ORDER BY c.signed_at DESC LIMIT 1) AS minimum_payout_cents,
       COALESCE(SUM(ROUND(rs.net_amount * 100)), 0)::text AS balance_cents,
@@ -77,12 +37,10 @@ export async function payeeBalances() {
     const minimum = p.minimum_payout_cents ?? 2500;
     const blocker = balance <= 0 ? "Nothing owed"
       : balance < minimum ? `Below ${money(minimum)} minimum (carries forward)`
-      : !p.trolley_recipient_id ? "Hasn't started payout setup"
-      : p.trolley_status !== "active" ? `Payout setup ${p.trolley_status ?? "incomplete"}`
       : null;
     return {
       licensor_id: p.licensor_id, company_name: p.company_name, contact_email: p.contact_email,
-      trolley_status: p.trolley_status, balance_cents: balance, minimum_payout_cents: minimum,
+      payment_method: p.payment_method ?? "ACH", balance_cents: balance, minimum_payout_cents: minimum,
       statements: Number(p.statements), periods: (p.periods ?? []).sort(), ready: blocker === null, blocker,
     };
   });
@@ -129,133 +87,82 @@ export async function createPayoutBatch(licensorIds: number[], actor: string) {
   }
 }
 
+/** A batch can be canceled until any payout in it has been recorded as paid. */
 export async function cancelPayoutBatch(batchId: number) {
-  const r = await query("DELETE FROM payout_batches WHERE id = $1 AND status = 'pending_review' AND trolley_batch_id IS NULL RETURNING id", [batchId]);
+  const r = await query(
+    `DELETE FROM payout_batches WHERE id = $1
+       AND NOT EXISTS (SELECT 1 FROM payouts p WHERE p.batch_id = $1 AND p.status = 'paid') RETURNING id`,
+    [batchId]
+  );
   return r.rows.length > 0;
 }
 
-/** Sends an approved batch to Trolley. Safe to retry: an existing Trolley batch is reused, not recreated. */
-export async function sendPayoutBatch(batchId: number, actor: string) {
-  const batch = (await query<{ status: string; trolley_batch_id: string | null }>(
-    "SELECT status, trolley_batch_id FROM payout_batches WHERE id = $1", [batchId])).rows[0];
-  if (!batch) throw new Error("Batch not found");
-  if (!["pending_review", "error"].includes(batch.status)) throw new Error(`This batch is already ${batch.status}.`);
-
-  const lines = await query<{ id: number; licensor_id: number; amount_cents: number; periods: string[]; trolley_recipient_id: string | null; trolley_status: string | null; company_name: string; contact_email: string }>(
-    `SELECT p.id, p.licensor_id, p.amount_cents, p.periods, l.trolley_recipient_id, l.trolley_status, l.company_name, l.contact_email
-     FROM payouts p JOIN licensors l ON l.id = p.licensor_id WHERE p.batch_id = $1 AND p.status = 'pending_review'`,
+async function closeBatchIfDone(batchId: number) {
+  await query(
+    `UPDATE payout_batches SET status = 'complete', completed_at = COALESCE(completed_at, NOW())
+     WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM payouts WHERE batch_id = $1 AND status = 'pending_review')`,
     [batchId]
   );
-  const notReady = lines.rows.filter((l) => !l.trolley_recipient_id || l.trolley_status !== "active");
-  if (notReady.length) throw new Error(`Payout setup isn't active for: ${notReady.map((l) => l.company_name).join(", ")}`);
-  if (!lines.rows.length) throw new Error("This batch has no payments to send.");
+}
 
-  try {
-    let trolleyBatchId = batch.trolley_batch_id;
-    if (!trolleyBatchId) {
-      const periods = [...new Set(lines.rows.flatMap((l) => l.periods))].sort();
-      const created = await trolley.createBatch({
-        description: `ReelMotion royalties ${periods.join(", ")} (batch #${batchId})`,
-        payments: lines.rows.map((l) => ({
-          recipientId: l.trolley_recipient_id!,
-          amountCents: l.amount_cents,
-          memo: `ReelMotion royalties ${l.periods.join(", ")}`.slice(0, 30),
-          externalId: `reelmotion-payout-${l.id}`,
-        })),
-      });
-      trolleyBatchId = created.id;
-      await query("UPDATE payout_batches SET trolley_batch_id = $2 WHERE id = $1", [batchId, trolleyBatchId]);
-    }
-    await trolley.quoteAndProcess(trolleyBatchId);
-    await query(
-      "UPDATE payout_batches SET status = 'processing', sent_at = NOW(), sent_by = $2, error = NULL WHERE id = $1",
-      [batchId, actor]
-    );
-    await query("UPDATE payouts SET status = 'processing', updated_at = NOW() WHERE batch_id = $1 AND status = 'pending_review'", [batchId]);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    await query("UPDATE payout_batches SET status = 'error', error = $2 WHERE id = $1", [batchId, message]);
-    throw err;
-  }
+/** Records a transfer sent from Relay: the payout and its statements become paid, and the licensor is emailed. */
+export async function markPayoutPaid(payoutId: number, opts: { reference: string; paidOn: string; actor: string }) {
+  const p = await query<{ batch_id: number; statement_ids: number[]; amount_cents: number; periods: string[]; licensor_id: number }>(
+    `UPDATE payouts SET status = 'paid', reference = $2, paid_at = $3::date, paid_by = $4, updated_at = NOW()
+     WHERE id = $1 AND status = 'pending_review'
+     RETURNING batch_id, statement_ids, amount_cents, periods, licensor_id`,
+    [payoutId, opts.reference, opts.paidOn, opts.actor]
+  );
+  const row = p.rows[0];
+  if (!row) throw new Error("That payout isn't waiting to be paid.");
+  await query(
+    `UPDATE royalty_statements SET status = 'paid', paid_at = $2::date, notes = COALESCE(notes || ' · ', '') || $3, updated_at = NOW()
+     WHERE id = ANY($1::int[]) AND status = 'pending'`,
+    [row.statement_ids, opts.paidOn, `Paid via Relay (ref ${opts.reference}, payout #${payoutId})`]
+  );
+  await query(
+    "UPDATE payout_batches SET status = 'processing', sent_at = COALESCE(sent_at, NOW()), sent_by = COALESCE(sent_by, $2) WHERE id = $1 AND status = 'pending_review'",
+    [row.batch_id, opts.actor]
+  );
+  await closeBatchIfDone(row.batch_id);
 
-  for (const l of lines.rows) {
-    email.send(l.contact_email, `ReelMotion payment of ${money(l.amount_cents)} is on its way`, email.layout(`
+  const l = (await query<{ contact_email: string }>("SELECT contact_email FROM licensors WHERE id = $1", [row.licensor_id])).rows[0];
+  if (l) {
+    email.send(l.contact_email, `ReelMotion payment of ${money(row.amount_cents)} sent`, email.layout(`
       <div class="card">
-        <h1>Your royalty payment is on its way</h1>
-        <p>ReelMotion has sent ${money(l.amount_cents)} for ${l.periods.join(", ")} to your payout account through Trolley.
-        Arrival time depends on your payout method.</p>
+        <h1>Your royalty payment was sent</h1>
+        <p>ReelMotion sent ${money(row.amount_cents)} for ${row.periods.join(", ")} by bank transfer on ${opts.paidOn}.
+        Transfer reference: ${opts.reference.replace(/[<>&"]/g, "")}. Bank transfers usually arrive within 1–3 business days.</p>
         <a class="btn" href="${APP_URL}/portal">View statements</a>
       </div>`)).catch(() => {});
   }
-  email.notifyAdmin(`Payout batch #${batchId} sent`, "PAYOUTS SENT", "A payout batch was sent through Trolley", [
-    ["Payments", lines.rows.length],
-    ["Total", money(lines.rows.reduce((s, l) => s + l.amount_cents, 0))],
-    ["Sent by", actor],
-  ]).catch(() => {});
 }
 
-const PAID = ["processed", "completed", "complete", "paid"];
-const FAILED = ["failed", "returned", "cancelled", "canceled"];
-
-/** Pulls payment statuses from Trolley; processed payments mark their statements paid. */
-export async function syncPayoutBatch(batchId: number) {
-  const batch = (await query<{ trolley_batch_id: string | null }>("SELECT trolley_batch_id FROM payout_batches WHERE id = $1", [batchId])).rows[0];
-  if (!batch?.trolley_batch_id) return;
-  const payments = await trolley.listBatchPayments(batch.trolley_batch_id);
-  for (const tp of payments) {
-    const id = Number((tp.externalId ?? "").replace("reelmotion-payout-", ""));
-    if (!id) continue;
-    const status = (tp.status ?? "").toLowerCase();
-    if (PAID.includes(status)) {
-      const p = await query<{ statement_ids: number[] }>(
-        `UPDATE payouts SET status = 'paid', trolley_payment_id = $2, trolley_status = $3, paid_at = COALESCE(paid_at, NOW()), updated_at = NOW()
-         WHERE id = $1 AND batch_id = $4 AND status <> 'paid' RETURNING statement_ids`,
-        [id, tp.id, status, batchId]
-      );
-      if (p.rows[0]) {
-        await query(
-          `UPDATE royalty_statements SET status = 'paid', paid_at = NOW(), notes = COALESCE(notes || ' · ', '') || $2, updated_at = NOW()
-           WHERE id = ANY($1::int[]) AND status = 'pending'`,
-          [p.rows[0].statement_ids, `Paid via Trolley payout #${id}`]
-        );
-      }
-    } else if (FAILED.includes(status)) {
-      const reason = Array.isArray(tp.returnedReason) ? tp.returnedReason.join(", ") : tp.returnedReason ?? tp.failureReason ?? status;
-      // A failed payout releases its statements so they can go in a later batch.
-      await query(
-        `UPDATE payouts SET status = 'failed', trolley_payment_id = $2, trolley_status = $3, failure_reason = $4, updated_at = NOW()
-         WHERE id = $1 AND batch_id = $5 AND status = 'processing'`,
-        [id, tp.id, status, reason, batchId]
-      );
-    } else {
-      await query("UPDATE payouts SET trolley_payment_id = $2, trolley_status = $3, updated_at = NOW() WHERE id = $1 AND batch_id = $4",
-        [id, tp.id, status, batchId]);
-    }
-  }
-  const open = await query("SELECT 1 FROM payouts WHERE batch_id = $1 AND status = 'processing' LIMIT 1", [batchId]);
-  await query(
-    `UPDATE payout_batches SET last_synced_at = NOW(),
-       status = CASE WHEN $2 THEN status ELSE 'complete' END,
-       completed_at = CASE WHEN $2 THEN completed_at ELSE COALESCE(completed_at, NOW()) END
-     WHERE id = $1`,
-    [batchId, open.rows.length > 0]
+/** Records a transfer that bounced or was never sent; its statements are released for a later batch. */
+export async function markPayoutFailed(payoutId: number, opts: { reason: string; actor: string }) {
+  const p = await query<{ batch_id: number }>(
+    `UPDATE payouts SET status = 'failed', failure_reason = $2, paid_by = $3, updated_at = NOW()
+     WHERE id = $1 AND status IN ('pending_review', 'paid') RETURNING batch_id`,
+    [payoutId, opts.reason, opts.actor]
   );
-}
-
-export async function syncOpenPayoutBatches() {
-  if (!trolley.trolleyConfigured()) return;
-  const open = await query<{ id: number }>("SELECT id FROM payout_batches WHERE status = 'processing'");
-  for (const b of open.rows) {
-    await syncPayoutBatch(b.id).catch((err) => console.error(`[payouts] sync batch ${b.id} failed:`, err));
-  }
+  if (!p.rows[0]) throw new Error("That payout can't be marked failed.");
+  // A payout recorded as paid by mistake also releases its statements.
+  await query(
+    `UPDATE royalty_statements SET status = 'pending', paid_at = NULL, updated_at = NOW()
+     WHERE id = ANY((SELECT statement_ids FROM payouts WHERE id = $1)::int[]) AND status = 'paid'`,
+    [payoutId]
+  );
+  await closeBatchIfDone(p.rows[0].batch_id);
 }
 
 export async function listPayoutBatches() {
   const batches = await query(
-    `SELECT b.*, COALESCE(json_agg(json_build_object(
-        'id', p.id, 'licensor_id', p.licensor_id, 'company_name', l.company_name, 'amount_cents', p.amount_cents,
-        'periods', p.periods, 'status', p.status, 'trolley_status', p.trolley_status, 'failure_reason', p.failure_reason,
-        'paid_at', p.paid_at) ORDER BY l.company_name) FILTER (WHERE p.id IS NOT NULL), '[]') AS payouts
+    `SELECT b.id, b.status, b.total_cents, b.created_by, b.created_at, b.completed_at,
+       COALESCE(json_agg(json_build_object(
+        'id', p.id, 'licensor_id', p.licensor_id, 'company_name', l.company_name, 'contact_email', l.contact_email,
+        'amount_cents', p.amount_cents, 'periods', p.periods, 'status', p.status, 'reference', p.reference,
+        'failure_reason', p.failure_reason, 'paid_at', p.paid_at, 'paid_by', p.paid_by) ORDER BY l.company_name)
+        FILTER (WHERE p.id IS NOT NULL), '[]') AS payouts
      FROM payout_batches b LEFT JOIN payouts p ON p.batch_id = b.id LEFT JOIN licensors l ON l.id = p.licensor_id
      GROUP BY b.id ORDER BY b.created_at DESC LIMIT 50`
   );

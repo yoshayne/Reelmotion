@@ -6,8 +6,6 @@ import { redis } from "./redis.js";
 import * as email from "./email.js";
 import { hashToken } from "./contracts.js";
 import type { PeriodCalculation } from "./royalties.js";
-import { trolleyConfigured } from "./trolley.js";
-import { ensureRecipient, payoutWidgetUrl, refreshRecipient } from "./payouts.js";
 
 const APP_URL = process.env.APP_URL ?? "https://reelmotionapp.com";
 const COOKIE = "rm_portal";
@@ -40,14 +38,11 @@ async function portalEmail(c: Context): Promise<string | null> {
   return r.rows[0]?.email ?? null;
 }
 
-interface LicensorRow {
-  id: number; company_name: string; contact_name: string | null; contact_email: string; rights_holder_id: number | null;
-  trolley_recipient_id: string | null; trolley_status: string | null;
-}
+interface LicensorRow { id: number; company_name: string; contact_name: string | null; rights_holder_id: number | null }
 
 async function licensorsFor(emailAddr: string) {
   const r = await query<LicensorRow>(
-    `SELECT DISTINCT l.id, l.company_name, l.contact_name, l.contact_email, l.rights_holder_id, l.trolley_recipient_id, l.trolley_status
+    `SELECT DISTINCT l.id, l.company_name, l.contact_name, l.rights_holder_id
      FROM licensors l JOIN licensing_contracts c ON c.licensor_id = l.id
      WHERE LOWER(l.contact_email) = $1 AND c.status = 'signed'
      ORDER BY l.company_name`,
@@ -136,54 +131,20 @@ export function registerPortalRoutes(app: Hono, clientIp: (c: Context) => string
       ),
     ]);
     const payouts = await query(
-      `SELECT p.id, p.licensor_id, p.amount_cents, p.periods, p.status, p.paid_at, b.sent_at
-       FROM payouts p JOIN payout_batches b ON b.id = p.batch_id
-       WHERE p.licensor_id = ANY($1::int[]) AND p.status IN ('processing', 'paid', 'failed')
-       ORDER BY b.sent_at DESC NULLS LAST`,
+      `SELECT p.id, p.licensor_id, p.amount_cents, p.periods, p.status, p.paid_at, p.reference
+       FROM payouts p
+       WHERE p.licensor_id = ANY($1::int[]) AND p.status = 'paid'
+       ORDER BY p.paid_at DESC`,
       [ids]
     );
     return c.json({
       email: addr,
-      payoutsConfigured: trolleyConfigured(),
-      licensors: licensors.map((l) => ({
-        id: l.id, company_name: l.company_name, contact_name: l.contact_name,
-        payout_status: l.trolley_recipient_id ? l.trolley_status ?? "incomplete" : "not_started",
-      })),
+      licensors: licensors.map((l) => ({ id: l.id, company_name: l.company_name, contact_name: l.contact_name })),
       contracts: contracts.rows,
       catalog: catalog.rows,
       statements: await statementsFor(holderIds),
       payouts: payouts.rows,
     });
-  });
-
-  // Opens Trolley's hosted form, where bank details and tax forms are entered (never stored by ReelMotion).
-  app.post("/api/portal/payout-setup", async (c) => {
-    const addr = await portalEmail(c);
-    if (!addr) return c.json({ error: "Not signed in" }, 401);
-    if (!trolleyConfigured()) return c.json({ error: "Payout setup isn't open yet." }, 503);
-    const body = await c.req.json<{ licensor_id?: number }>().catch(() => ({} as { licensor_id?: number }));
-    const licensor = (await licensorsFor(addr)).find((l) => l.id === Number(body.licensor_id));
-    if (!licensor) return c.json({ error: "Not found" }, 404);
-    try {
-      const { status } = await ensureRecipient(licensor.id);
-      return c.json({ widgetUrl: payoutWidgetUrl(licensor), status });
-    } catch (err) {
-      console.error("[portal] payout setup failed:", err);
-      return c.json({ error: "Couldn't open payout setup. Try again shortly." }, 502);
-    }
-  });
-
-  app.post("/api/portal/payout-status", async (c) => {
-    const addr = await portalEmail(c);
-    if (!addr) return c.json({ error: "Not signed in" }, 401);
-    const body = await c.req.json<{ licensor_id?: number }>().catch(() => ({} as { licensor_id?: number }));
-    const licensor = (await licensorsFor(addr)).find((l) => l.id === Number(body.licensor_id));
-    if (!licensor) return c.json({ error: "Not found" }, 404);
-    try {
-      return c.json({ status: (await refreshRecipient(licensor.id)) ?? "not_started" });
-    } catch {
-      return c.json({ status: licensor.trolley_status ?? "incomplete" });
-    }
   });
 
   app.get("/api/portal/contracts/:id", async (c) => {

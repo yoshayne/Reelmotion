@@ -14,101 +14,12 @@ interface Statement {
   lines: { video_id: number; title: string; qualified_seconds: number; share: number; title_revenue_cents: number; percent: number; payout_cents: number; status: string; paid_at: string | null }[];
 }
 interface CatalogItem { id: number; contract_id: number; title: string; series_title: string | null; season_number: number | null; episode_number: number | null; added_at: string; removed_at: string | null }
-interface Payout { id: number; licensor_id: number; amount_cents: number; periods: string[]; status: "processing" | "paid" | "failed"; paid_at: string | null; sent_at: string | null }
-
-const PAYOUT_LABEL: Record<string, { text: string; cls: string }> = {
-  not_started: { text: "Not set up", cls: "bg-gray-700/40 text-gray-300" },
-  incomplete: { text: "Setup incomplete", cls: "bg-yellow-600/20 text-yellow-300" },
-  active: { text: "Ready to receive payments", cls: "bg-emerald-600/20 text-emerald-400" },
-};
-
-// Trolley's hosted form, where bank details and tax forms are entered; ReelMotion never sees them.
-function PayoutSetup({ licensor, configured, onStatus }: {
-  licensor: { id: number; company_name: string; payout_status: string };
-  configured: boolean;
-  onStatus: (s: string) => void;
-}) {
-  const [url, setUrl] = useState<string | null>(null);
-  const [height, setHeight] = useState(820);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const refresh = useCallback(async () => {
-    const r = await fetch("/api/portal/payout-status", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ licensor_id: licensor.id }) });
-    if (r.ok) onStatus(((await r.json()) as { status: string }).status);
-  }, [licensor.id, onStatus]);
-
-  useEffect(() => {
-    if (!url) return;
-    const onMessage = (e: MessageEvent) => {
-      if (e.origin !== "https://widget.trolley.com") return;
-      const data = typeof e.data === "string" ? (() => { try { return JSON.parse(e.data); } catch { return null; } })() : e.data;
-      if (!data || typeof data !== "object") return;
-      if (data.event === "document.height" && Number(data.document?.height) > 0) setHeight(Math.min(2400, Number(data.document.height) + 40));
-      if (data.event === "module.successful") refresh();
-    };
-    window.addEventListener("message", onMessage);
-    return () => window.removeEventListener("message", onMessage);
-  }, [url, refresh]);
-
-  const open = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      const r = await fetch("/api/portal/payout-setup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ licensor_id: licensor.id }) });
-      const b = (await r.json()) as { widgetUrl?: string; error?: string };
-      if (!r.ok || !b.widgetUrl) throw new Error(b.error ?? "Couldn't open payout setup.");
-      setUrl(b.widgetUrl);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Couldn't open payout setup.");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const status = PAYOUT_LABEL[licensor.payout_status] ?? PAYOUT_LABEL.incomplete;
-  if (!configured) {
-    return (
-      <div className="rounded-xl border border-gray-800 bg-gray-900/30 p-4 flex gap-3 items-start text-sm">
-        <Clock className="w-4 h-4 text-gray-400 mt-0.5 flex-shrink-0" />
-        <p className="text-gray-300">Payout setup (bank details and tax form) will open here soon. ReelMotion will email you when it's ready.</p>
-      </div>
-    );
-  }
-  return (
-    <div className="rounded-xl border border-gray-800 bg-gray-900/40 p-4 space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 className="font-bold">Payouts{licensor.company_name ? ` · ${licensor.company_name}` : ""}</h2>
-          <p className="text-xs text-gray-500">Bank details and tax forms are handled securely by Trolley, ReelMotion's payout provider.</p>
-        </div>
-        <span className={`text-xs px-2.5 py-1 rounded-full font-bold ${status.cls}`}>{status.text}</span>
-      </div>
-      {!url ? (
-        <div className="flex flex-wrap gap-2">
-          <button onClick={open} disabled={busy} className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-sm font-bold disabled:opacity-50">
-            {busy ? "Opening…" : licensor.payout_status === "active" ? "Update payout details" : "Set up payouts"}
-          </button>
-          {licensor.payout_status !== "not_started" && (
-            <button onClick={refresh} className="px-4 py-2 rounded-lg border border-gray-700 text-sm">Check status</button>
-          )}
-        </div>
-      ) : (
-        <div className="space-y-2">
-          <iframe title="Trolley payout setup" src={url} className="w-full rounded-lg bg-white" style={{ height }} />
-          <button onClick={() => { setUrl(null); refresh(); }} className="px-4 py-2 rounded-lg border border-gray-700 text-sm">Done</button>
-        </div>
-      )}
-      {error && <p className="text-sm text-red-400">{error}</p>}
-    </div>
-  );
-}
+interface Payout { id: number; licensor_id: number; amount_cents: number; periods: string[]; status: "paid"; paid_at: string | null; reference: string | null }
 
 interface Me {
   email: string;
-  payoutsConfigured: boolean;
   payouts: Payout[];
-  licensors: { id: number; company_name: string; contact_name: string | null; payout_status: string }[];
+  licensors: { id: number; company_name: string; contact_name: string | null }[];
   contracts: { id: number; revenue_share_percent: string; effective_date: string | null; term_years: number; territory: string; exclusivity: string; signed_at: string; signer_name: string; signer_title: string; signed_hash: string }[];
   catalog: CatalogItem[];
   statements: Statement[];
@@ -319,15 +230,12 @@ export default function LicensorPortal() {
         ))}
       </div>
 
-      <div className="space-y-3 mb-6">
-        {me.licensors.map((l) => (
-          <PayoutSetup
-            key={l.id}
-            licensor={{ ...l, company_name: me.licensors.length > 1 ? l.company_name : "" }}
-            configured={me.payoutsConfigured}
-            onStatus={(s) => setMe((m) => m && { ...m, licensors: m.licensors.map((x) => (x.id === l.id ? { ...x, payout_status: s } : x)) })}
-          />
-        ))}
+      <div className="rounded-xl border border-gray-800 bg-gray-900/30 p-4 mb-6 flex gap-3 items-start text-sm">
+        <Clock className="w-4 h-4 text-gray-400 mt-0.5 flex-shrink-0" />
+        <p className="text-gray-300">
+          ReelMotion pays by bank transfer within 15 days of each statement, to the account you give us in writing.
+          Each payment appears below with its transfer reference, and you'll get an email when it's sent.
+        </p>
       </div>
 
       <div className="flex gap-1 bg-gray-900 border border-gray-800 rounded-lg p-1 w-fit mb-6">
@@ -345,11 +253,9 @@ export default function LicensorPortal() {
           <ul className="divide-y divide-gray-800 rounded-xl border border-gray-800">
             {me.payouts.map((p) => (
               <li key={p.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-sm">
-                <span>{p.periods.map(monthName).join(", ")} <span className="text-gray-500">· sent {day(p.sent_at)}</span></span>
+                <span>{p.periods.map(monthName).join(", ")} <span className="text-gray-500">· ref {p.reference ?? "—"}</span></span>
                 <span className="flex items-center gap-2">
-                  <span className={`text-xs px-2 py-0.5 rounded-full ${p.status === "paid" ? "bg-emerald-600/20 text-emerald-400" : p.status === "failed" ? "bg-red-900/40 text-red-300" : "bg-blue-600/20 text-blue-300"}`}>
-                    {p.status === "paid" ? `Paid ${day(p.paid_at)}` : p.status === "failed" ? "Failed, will be retried" : "On its way"}
-                  </span>
+                  <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-600/20 text-emerald-400">Sent {day(p.paid_at)}</span>
                   <span className="font-bold">{money(p.amount_cents)}</span>
                 </span>
               </li>
