@@ -2185,6 +2185,11 @@ app.get("/api/contracts/sign/:token", async (c) => {
   if (!contract.first_viewed_at) {
     await query("UPDATE licensing_contracts SET first_viewed_at = NOW() WHERE id = $1", [contract.id]);
     await logContractEvent(contract.id, "viewed", contract.contact_email, null, clientIp(c));
+    email.notifyAdmin(`Contract viewed: ${contract.company_name ?? contract.contact_email}`, "CONTRACT VIEWED", "A licensor opened their agreement", [
+      ["Company", contract.company_name ?? "(name pending)"],
+      ["Email", contract.contact_email],
+      ["Contract", `#${contract.id}`],
+    ]).catch(() => {});
   }
   return c.json({
     status: "awaiting_signature",
