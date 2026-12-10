@@ -24,7 +24,7 @@ interface Contract {
   signer_name: string | null;
   signer_title: string | null;
   signed_hash: string | null;
-  company_name: string;
+  company_name: string | null;
   contact_name: string | null;
   contact_email: string;
 }
@@ -71,7 +71,7 @@ function TermsFields({ form, setForm }: { form: TermsForm; setForm: (f: TermsFor
   );
   return (
     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-      {field("company_name", "Company name", { required: true })}
+      {field("company_name", "Company name (optional — they can fill it in when signing)")}
       {field("contact_email", "Contact email (link goes here)", { type: "email", required: true })}
       {field("contact_name", "Contact name (optional)")}
       {field("revenue_share_percent", "Revenue share to licensor (%)", { type: "number", min: 1, max: 99, step: "0.5", required: true })}
@@ -461,7 +461,7 @@ function ContractDetail({ id, onChanged, onClose }: { id: number; onChanged: () 
       setDetail(body);
       const c = body.contract;
       setForm({
-        company_name: c.company_name, contact_email: c.contact_email, contact_name: c.contact_name ?? "",
+        company_name: c.company_name ?? "", contact_email: c.contact_email, contact_name: c.contact_name ?? "",
         revenue_share_percent: String(Number(c.revenue_share_percent)), effective_date: c.effective_date ?? "",
         term_years: String(c.term_years), territory: c.territory, exclusivity: c.exclusivity,
         governing_state: c.governing_state, payment_method: c.payment_method,
@@ -500,7 +500,7 @@ function ContractDetail({ id, onChanged, onClose }: { id: number; onChanged: () 
     <div className="space-y-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <h2 className="text-xl font-black">{c.company_name}</h2>
+          <h2 className="text-xl font-black">{c.company_name ?? c.contact_email}</h2>
           <p className="text-sm text-gray-400">Contract #{c.id} · {Number(c.revenue_share_percent)}% revenue share · {c.contact_email}</p>
         </div>
         <div className="flex items-center gap-2">
@@ -668,7 +668,7 @@ export default function AdminAcquisitions() {
                 {contracts.map((c) => (
                   <tr key={c.id} className="hover:bg-gray-900/50 cursor-pointer" onClick={() => setSelected(c.id)}>
                     <td className="px-3 py-2.5">
-                      <button className="text-left hover:underline" onClick={(e) => { e.stopPropagation(); setSelected(c.id); }}>{c.company_name}</button>
+                      <button className="text-left hover:underline" onClick={(e) => { e.stopPropagation(); setSelected(c.id); }}>{c.company_name ?? <span className="text-gray-400">{c.contact_email} (name pending)</span>}</button>
                       <div className="text-xs text-gray-500">{c.contact_email}</div>
                     </td>
                     <td className="px-3 py-2.5">{Number(c.revenue_share_percent)}%</td>

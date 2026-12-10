@@ -25,7 +25,7 @@ export interface ContractRow {
   signer_title: string | null;
   signer_email: string | null;
   signed_hash: string | null;
-  company_name: string;
+  company_name: string | null;
   entity_description: string | null;
   address: string | null;
   contact_name: string | null;

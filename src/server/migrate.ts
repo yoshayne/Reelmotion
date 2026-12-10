@@ -900,5 +900,6 @@ export async function runMigrations() {
     )
   `);
 
+  await query("ALTER TABLE licensors ALTER COLUMN company_name DROP NOT NULL");
   console.log("DB migrations complete.");
 }

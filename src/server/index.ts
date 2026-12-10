@@ -1810,7 +1810,6 @@ interface ContractInput {
 
 function validateContractInput(b: ContractInput, requireLicensor: boolean): string | null {
   if (requireLicensor) {
-    if (!b.company_name?.trim()) return "Enter the company name.";
     if (!b.contact_email?.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(b.contact_email.trim())) return "Enter a valid contact email.";
   }
   if (b.revenue_share_percent !== undefined && !(b.revenue_share_percent > 0 && b.revenue_share_percent < 100)) {
@@ -1838,7 +1837,7 @@ app.post("/api/admin/contracts", clerkAuth, requireAdmin, async (c) => {
   if (invalid) return c.json({ error: invalid }, 400);
   const licensor = await query<{ id: number }>(
     "INSERT INTO licensors (company_name, contact_email, contact_name) VALUES ($1, $2, $3) RETURNING id",
-    [b.company_name!.trim(), b.contact_email!.trim().toLowerCase(), b.contact_name?.trim() || null]
+    [b.company_name?.trim() || null, b.contact_email!.trim().toLowerCase(), b.contact_name?.trim() || null]
   );
   const contract = await query<{ id: number }>(
     `INSERT INTO licensing_contracts (licensor_id, template_version, revenue_share_percent, effective_date, term_years,
@@ -1907,11 +1906,11 @@ app.post("/api/admin/contracts/:id/send", clerkAuth, requireAdmin, async (c) => 
   const link = `${APP_URL}/sign/${invite.token}`;
   const emailed = await email.send(
     contract.contact_email,
-    `ReelMotion content agreement for ${contract.company_name}`,
+    `ReelMotion content agreement${contract.company_name ? ` for ${contract.company_name}` : ""}`,
     email.layout(`
       <div class="card">
         <h1>Your ReelMotion content agreement</h1>
-        <p>ReelMotion has prepared a content acquisition agreement for ${contract.company_name.replace(/[<>&"]/g, "")} with a ${Number(contract.revenue_share_percent)}% revenue share.</p>
+        <p>ReelMotion has prepared a content acquisition agreement for ${(contract.company_name ?? "your company").replace(/[<>&"]/g, "")} with a ${Number(contract.revenue_share_percent)}% revenue share.</p>
         <p>Review the agreement, add your company details and sign online. This private link expires in ${INVITE_DAYS} days.</p>
         <a class="btn" href="${link}">Review and sign</a>
       </div>`)
@@ -2206,21 +2205,21 @@ app.post("/api/contracts/sign/:token", async (c) => {
     return c.json({ error: "This link has expired. Ask ReelMotion to send a new one." }, 410);
   }
   const b = await c.req.json<{
-    entity_description?: string; address?: string; contact_name?: string;
+    company_name?: string; entity_description?: string; address?: string; contact_name?: string;
     signer_name?: string; signer_title?: string; agree?: boolean;
   }>().catch(() => ({} as Record<string, never>));
   const need = (v: string | undefined) => (v ?? "").trim().slice(0, 300);
   const fields = {
-    entity: need(b.entity_description), address: need(b.address), contact: need(b.contact_name),
+    company: need(b.company_name), entity: need(b.entity_description), address: need(b.address), contact: need(b.contact_name),
     signer: need(b.signer_name), title: need(b.signer_title),
   };
-  if (!fields.entity || !fields.address || !fields.contact) return c.json({ error: "Fill in your company details." }, 400);
+  if (!fields.company || !fields.entity || !fields.address || !fields.contact) return c.json({ error: "Fill in your company details." }, 400);
   if (!fields.signer || !fields.title) return c.json({ error: "Type your full name and title to sign." }, 400);
   if (b.agree !== true) return c.json({ error: "Agree to sign electronically to continue." }, 400);
 
   await query(
-    "UPDATE licensors SET entity_description = $2, address = $3, contact_name = $4, updated_at = NOW() WHERE id = $1",
-    [contract.licensor_id, fields.entity, fields.address, fields.contact]
+    "UPDATE licensors SET company_name = $5, entity_description = $2, address = $3, contact_name = $4, updated_at = NOW() WHERE id = $1",
+    [contract.licensor_id, fields.entity, fields.address, fields.contact, fields.company]
   );
   const today = new Date().toISOString().slice(0, 10);
   await query("UPDATE licensing_contracts SET effective_date = COALESCE(effective_date, $2::date) WHERE id = $1", [contract.id, today]);
@@ -2244,7 +2243,7 @@ app.post("/api/contracts/sign/:token", async (c) => {
   if (!holder.rows[0]?.rights_holder_id) {
     const rh = await query<{ id: number }>(
       "INSERT INTO rights_holders (name, email, payment_method, notes) VALUES ($1, $2, $3, $4) RETURNING id",
-      [fresh.company_name, fresh.contact_email, fresh.payment_method, `Licensor under contract #${contract.id}`]
+      [fresh.company_name!, fresh.contact_email, fresh.payment_method, `Licensor under contract #${contract.id}`]
     );
     await query("UPDATE licensors SET rights_holder_id = $2 WHERE id = $1", [contract.licensor_id, rh.rows[0].id]);
   }
@@ -2258,13 +2257,13 @@ app.post("/api/contracts/sign/:token", async (c) => {
     <div class="row"><span class="label">Signed at</span><span>${signedAt}</span></div>
     <div class="row"><span class="label">Document fingerprint (SHA-256)</span><span style="word-break:break-all">${hash}</span></div></div>`;
   const copy = email.layout(`<div class="card"><h1>Signed: ReelMotion Content Acquisition Agreement</h1>
-    <p>Contract #${contract.id} with ${fresh.company_name.replace(/[<>&"]/g, "")} is signed. Keep this email as your copy.</p>
+    <p>Contract #${contract.id} with ${fresh.company_name!.replace(/[<>&"]/g, "")} is signed. Keep this email as your copy.</p>
     <p>You can see your agreement, your titles on ReelMotion and your monthly statements anytime in your licensor portal.</p>
     <a class="btn" href="${APP_URL}/portal">Open licensor portal</a></div>
     ${certificate}<div class="card">${signedHtml}</div>`);
   email.send(fresh.contact_email, "Your signed ReelMotion content agreement", copy).catch(() => {});
-  email.notifyAdmin(`Contract signed: ${fresh.company_name}`, "CONTRACT SIGNED", "A content agreement was signed", [
-    ["Company", fresh.company_name],
+  email.notifyAdmin(`Contract signed: ${fresh.company_name!}`, "CONTRACT SIGNED", "A content agreement was signed", [
+    ["Company", fresh.company_name!],
     ["Signed by", `${fields.signer}, ${fields.title}`],
     ["Revenue share", `${Number(fresh.revenue_share_percent)}%`],
     ["Contract", `#${contract.id}`],

@@ -5,7 +5,7 @@ import { CheckCircle } from "lucide-react";
 
 interface Awaiting {
   status: "awaiting_signature";
-  companyName: string;
+  companyName: string | null;
   contactEmail: string;
   contactName: string | null;
   entityDescription: string | null;
@@ -33,6 +33,12 @@ const US_STATES = [
 ];
 
 // How each business type reads in the contract's Deal Terms.
+const SIGNER_ROLES = [
+  "Owner", "Co-Owner", "Managing Member", "Member", "Partner", "Managing Partner", "President", "Vice President",
+  "CEO", "COO", "CFO", "Director", "Executive Producer", "Producer", "Distributor", "Sales Agent",
+  "Rights Manager", "Licensing Manager", "Authorized Representative", "Attorney-in-Fact",
+];
+
 const ENTITY_TYPES: { value: string; label: string; phrase: (place: string) => string }[] = [
   { value: "llc", label: "Limited liability company (LLC)", phrase: (p) => `${p} limited liability company` },
   { value: "corporation", label: "Corporation (including S corp)", phrase: (p) => `${p} corporation` },
@@ -58,9 +64,11 @@ export default function ContractSign() {
   const { token = "" } = useParams<{ token: string }>();
   const [data, setData] = useState<Awaiting | Signed | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [form, setForm] = useState({ entity_description: "", address: "", contact_name: "", signer_name: "", signer_title: "", agree: false });
+  const [form, setForm] = useState({ company_name: "", entity_description: "", address: "", contact_name: "", signer_name: "", signer_title: "", agree: false });
   const [entityState, setEntityState] = useState("");
   const [entityType, setEntityType] = useState("");
+  const [role, setRole] = useState("");
+  const [otherRole, setOtherRole] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
@@ -73,6 +81,7 @@ export default function ContractSign() {
         if (body.status === "awaiting_signature") {
           setForm((f) => ({
             ...f,
+            company_name: body.companyName ?? "",
             entity_description: body.entityDescription ?? "",
             address: body.address ?? "",
             contact_name: body.contactName ?? "",
@@ -93,7 +102,7 @@ export default function ContractSign() {
       const r = await fetch(`/api/contracts/sign/${encodeURIComponent(token)}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...form, entity_description: describeEntity(entityState, entityType) }),
+        body: JSON.stringify({ ...form, entity_description: describeEntity(entityState, entityType), signer_title: role === "Other" ? otherRole : role }),
       });
       const body = await r.json();
       if (!r.ok) throw new Error(body.error ?? "Couldn't sign. Try again.");
@@ -138,7 +147,7 @@ export default function ContractSign() {
         {data?.status === "awaiting_signature" && (
           <div className="space-y-6">
             <div>
-              <h1 className="text-2xl font-black">Content agreement for {data.companyName}</h1>
+              <h1 className="text-2xl font-black">Content agreement{data.companyName ? ` for ${data.companyName}` : ""}</h1>
               <p className="text-sm text-gray-400 mt-1">
                 Review the agreement below ({data.revenueSharePercent}% revenue share to you), add your company details, and sign at the bottom.
               </p>
@@ -152,6 +161,10 @@ export default function ContractSign() {
                 <p className="text-xs text-gray-500">These appear in the Deal Terms of your signed copy.</p>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="text-sm space-y-1 sm:col-span-2">
+                  <span className="text-gray-400">Legal company name</span>
+                  <input required value={form.company_name} onChange={set("company_name")} placeholder="e.g. Sunrise Pictures LLC" autoComplete="organization" className={input} />
+                </label>
                 <label className="text-sm space-y-1">
                   <span className="text-gray-400">State where your business is registered</span>
                   <select required value={entityState} onChange={(e) => setEntityState(e.target.value)} className={input}>
@@ -187,14 +200,24 @@ export default function ContractSign() {
                   <input required value={form.signer_name} onChange={set("signer_name")} autoComplete="name" className={input} />
                 </label>
                 <label className="text-sm space-y-1">
-                  <span className="text-gray-400">Title</span>
-                  <input required value={form.signer_title} onChange={set("signer_title")} placeholder="e.g. Owner, CEO" className={input} />
+                  <span className="text-gray-400">Your role</span>
+                  <select required value={role} onChange={(e) => setRole(e.target.value)} className={input}>
+                    <option value="">Select your role</option>
+                    {SIGNER_ROLES.map((r) => <option key={r} value={r}>{r}</option>)}
+                    <option value="Other">Other</option>
+                  </select>
                 </label>
+                {role === "Other" && (
+                  <label className="text-sm space-y-1 sm:col-span-2">
+                    <span className="text-gray-400">Your title</span>
+                    <input required value={otherRole} onChange={(e) => setOtherRole(e.target.value)} className={input} />
+                  </label>
+                )}
               </div>
               <label className="flex items-start gap-2 text-sm text-gray-300">
                 <input type="checkbox" checked={form.agree} onChange={set("agree")} className="mt-1" required />
                 <span>
-                  I have authority to sign for {data.companyName}. I agree to this agreement and to sign it electronically; typing my name
+                  I have authority to sign for {form.company_name.trim() || "this company"}. I agree to this agreement and to sign it electronically; typing my name
                   above is my signature.
                 </span>
               </label>
