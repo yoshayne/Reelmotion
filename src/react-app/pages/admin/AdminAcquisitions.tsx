@@ -84,6 +84,174 @@ function TermsFields({ form, setForm }: { form: TermsForm; setForm: (f: TermsFor
   );
 }
 
+interface CatalogEntry {
+  id: number; video_id: number; title: string; series_title: string | null; season_number: number | null;
+  episode_number: number | null; is_published: boolean; added_at: string; removed_at: string | null;
+  added_by: string | null; removed_by: string | null; added_notice_sent_at: string | null; removed_notice_sent_at: string | null;
+}
+interface VideoOption {
+  id: number; title: string; series_id: number | null; series_title: string | null; season_number: number | null;
+  episode_number: number | null; is_published: boolean; active_contract_id: number | null; active_company: string | null;
+}
+const titleLabel = (v: { title: string; series_title: string | null; season_number: number | null; episode_number: number | null }) =>
+  `${v.series_title ? `${v.series_title} · ` : ""}${v.episode_number != null ? `S${v.season_number ?? 1}E${v.episode_number} · ` : ""}${v.title}`;
+
+// The titles ReelMotion has placed on the service under this contract.
+function ContractCatalog({ contractId, onChanged }: { contractId: number; onChanged: () => void }) {
+  const [entries, setEntries] = useState<CatalogEntry[]>([]);
+  const [videos, setVideos] = useState<VideoOption[]>([]);
+  const [picking, setPicking] = useState(false);
+  const [search, setSearch] = useState("");
+  const [chosen, setChosen] = useState<Set<number>>(new Set());
+  const [removing, setRemoving] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+
+  const load = useCallback(() => {
+    apiFetch(`/api/admin/contracts/${contractId}/titles`).then(async (r) => {
+      if (!r.ok) return;
+      const b = (await r.json()) as { entries: CatalogEntry[]; videos: VideoOption[] };
+      setEntries(b.entries);
+      setVideos(b.videos);
+    });
+  }, [contractId]);
+  useEffect(load, [load]);
+
+  const active = entries.filter((e) => !e.removed_at);
+  const past = entries.filter((e) => e.removed_at);
+  const term = search.trim().toLowerCase();
+  const available = videos.filter((v) => !term || titleLabel(v).toLowerCase().includes(term));
+  const seriesOptions = [...new Map(available.filter((v) => v.series_id).map((v) => [v.series_id!, v.series_title!])).entries()];
+
+  const submit = async (payload: { video_ids?: number[]; series_id?: number }) => {
+    setBusy(true);
+    setMessage(null);
+    try {
+      const r = await apiFetch(`/api/admin/contracts/${contractId}/titles`, { method: "POST", body: JSON.stringify(payload) });
+      const b = (await r.json()) as { added?: number; skipped?: string[]; error?: string };
+      if (!r.ok) throw new Error(b.error ?? "Couldn't add titles.");
+      setMessage(`${b.added} title${b.added === 1 ? "" : "s"} added and the licensor notified.${b.skipped?.length ? ` Skipped: ${b.skipped.join("; ")}` : ""}`);
+      setChosen(new Set());
+      setPicking(false);
+      load();
+      onChanged();
+    } catch (e) {
+      setMessage(e instanceof Error ? e.message : "Couldn't add titles.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async (entryId: number) => {
+    setBusy(true);
+    setMessage(null);
+    try {
+      const r = await apiFetch(`/api/admin/contracts/${contractId}/titles/${entryId}/remove`, { method: "POST" });
+      const b = (await r.json()) as { error?: string };
+      if (!r.ok) throw new Error(b.error ?? "Couldn't remove the title.");
+      setMessage("Title removed and the licensor notified. Earnings stop today.");
+      setRemoving(null);
+      load();
+      onChanged();
+    } catch (e) {
+      setMessage(e instanceof Error ? e.message : "Couldn't remove the title.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="rounded-xl border border-gray-800 bg-gray-900/50 p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="font-bold">Catalog on ReelMotion ({active.length})</h3>
+          <p className="text-xs text-gray-500">Each title earns this contract's revenue share from the day it's added until it's removed. The licensor is emailed every change.</p>
+        </div>
+        {!picking && (
+          <button onClick={() => setPicking(true)} className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-sm font-bold">
+            <Plus className="w-4 h-4" /> Add titles
+          </button>
+        )}
+      </div>
+
+      {picking && (
+        <div className="rounded-lg border border-gray-800 bg-gray-950 p-3 space-y-3">
+          <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search titles or series…" aria-label="Search titles" className={input} />
+          {seriesOptions.length > 0 && (
+            <div className="flex flex-wrap gap-2">
+              {seriesOptions.map(([sid, stitle]) => (
+                <button key={sid} onClick={() => submit({ series_id: sid })} disabled={busy}
+                  className="px-3 py-1.5 rounded-full border border-gray-700 text-xs hover:border-red-600 disabled:opacity-50">
+                  + Whole series: {stitle}
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="max-h-72 overflow-y-auto rounded-lg border border-gray-800 divide-y divide-gray-900">
+            {available.map((v) => {
+              const elsewhere = v.active_contract_id !== null;
+              return (
+                <label key={v.id} className={`flex items-center gap-3 px-3 py-2 text-sm ${elsewhere ? "opacity-50" : "cursor-pointer hover:bg-gray-900"}`}>
+                  <input type="checkbox" disabled={elsewhere} checked={chosen.has(v.id)}
+                    onChange={(e) => setChosen((s) => { const n = new Set(s); if (e.target.checked) n.add(v.id); else n.delete(v.id); return n; })} />
+                  <span className="flex-1 min-w-0 truncate">{titleLabel(v)}</span>
+                  {!v.is_published && <span className="text-[10px] uppercase text-gray-500">Unpublished</span>}
+                  {elsewhere && <span className="text-xs text-gray-500">{v.active_contract_id === contractId ? "In this catalog" : `In ${v.active_company ?? "another"} catalog`}</span>}
+                </label>
+              );
+            })}
+            {available.length === 0 && <p className="px-3 py-4 text-sm text-gray-500">No titles match.</p>}
+          </div>
+          <div className="flex gap-2">
+            <button onClick={() => submit({ video_ids: [...chosen] })} disabled={busy || chosen.size === 0}
+              className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-sm font-bold disabled:opacity-40">
+              {busy ? "Adding…" : `Add ${chosen.size || ""} selected`}
+            </button>
+            <button onClick={() => { setPicking(false); setChosen(new Set()); }} className="px-4 py-2 rounded-lg border border-gray-700 text-sm">Cancel</button>
+          </div>
+        </div>
+      )}
+
+      {message && <p className="text-sm text-gray-300">{message}</p>}
+
+      {active.length === 0 ? (
+        <p className="text-sm text-gray-500">No titles on the service under this contract yet.</p>
+      ) : (
+        <ul className="divide-y divide-gray-800">
+          {active.map((e) => (
+            <li key={e.id} className="flex flex-wrap items-center gap-3 py-2 text-sm">
+              <span className="flex-1 min-w-[12rem]">
+                {titleLabel(e)}
+                <span className="block text-xs text-gray-500">
+                  Added {d(e.added_at)} by {e.added_by ?? "admin"} · {e.added_notice_sent_at ? "notice emailed" : "notice not sent"}
+                </span>
+              </span>
+              {removing === e.id ? (
+                <span className="flex items-center gap-2">
+                  <span className="text-xs text-yellow-300">Remove? Earnings stop today.</span>
+                  <button onClick={() => remove(e.id)} disabled={busy} className="px-3 py-1 rounded-lg bg-red-700 text-xs font-bold">Remove</button>
+                  <button onClick={() => setRemoving(null)} className="px-3 py-1 rounded-lg border border-gray-700 text-xs">Cancel</button>
+                </span>
+              ) : (
+                <button onClick={() => setRemoving(e.id)} className="text-xs text-gray-400 hover:text-red-300">Remove</button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {past.length > 0 && (
+        <details className="text-sm">
+          <summary className="cursor-pointer text-gray-400">Previously in catalog ({past.length})</summary>
+          <ul className="mt-2 space-y-1 text-xs text-gray-500">
+            {past.map((e) => <li key={e.id}>{titleLabel(e)} · {d(e.added_at)} – {d(e.removed_at)}</li>)}
+          </ul>
+        </details>
+      )}
+    </section>
+  );
+}
+
 function ContractDetail({ id, onChanged, onClose }: { id: number; onChanged: () => void; onClose: () => void }) {
   const [detail, setDetail] = useState<Detail | null>(null);
   const [editing, setEditing] = useState(false);
@@ -195,6 +363,8 @@ function ContractDetail({ id, onChanged, onClose }: { id: number; onChanged: () 
           <button type="submit" disabled={busy} className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-sm font-bold disabled:opacity-50">Save terms</button>
         </form>
       )}
+
+      {c.status === "signed" && <ContractCatalog contractId={c.id} onChanged={load} />}
 
       <ContractDocument html={detail.html} />
 

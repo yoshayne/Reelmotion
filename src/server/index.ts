@@ -1917,6 +1917,113 @@ app.post("/api/admin/contracts/:id/void", clerkAuth, requireAdmin, async (c) => 
   return c.json({ voided: true });
 });
 
+// ── Licensor catalog: ReelMotion adds, removes or swaps titles (notice only, per the agreement) ──
+
+async function sendCatalogNotice(contract: ContractRow, change: "added" | "removed", titles: string[]) {
+  const list = titles.map((t) => `<li>${t.replace(/[<>&"]/g, "")}</li>`).join("");
+  const date = new Date().toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" });
+  const verb = change === "added" ? "added to" : "removed from";
+  return email.send(
+    contract.contact_email,
+    `ReelMotion catalog update: ${titles.length} title${titles.length === 1 ? "" : "s"} ${verb} the service`,
+    email.layout(`
+      <div class="card">
+        <h1>Catalog update</h1>
+        <p>Under section 2.5 of your ReelMotion Content Acquisition Agreement (contract #${contract.id}), the following
+        title${titles.length === 1 ? " was" : "s were"} ${verb} the ReelMotion service on ${date}:</p>
+        <ul>${list}</ul>
+        <p>${change === "added"
+          ? `${titles.length === 1 ? "It earns" : "They earn"} your ${Number(contract.revenue_share_percent)}% revenue share from today.`
+          : "Amounts already earned are not affected."}</p>
+      </div>`)
+  );
+}
+
+app.get("/api/admin/contracts/:id/titles", clerkAuth, requireAdmin, async (c) => {
+  const id = Number(c.req.param("id"));
+  const [entries, videos] = await Promise.all([
+    query(
+      `SELECT ct.id, ct.video_id, v.title, s.title AS series_title, v.season_number, v.episode_number, v.is_published,
+         ct.added_at, ct.removed_at, ct.added_by, ct.removed_by, ct.added_notice_sent_at, ct.removed_notice_sent_at
+       FROM contract_titles ct JOIN videos v ON v.id = ct.video_id LEFT JOIN series s ON s.id = v.series_id
+       WHERE ct.contract_id = $1
+       ORDER BY ct.removed_at IS NOT NULL, s.title NULLS LAST, v.season_number NULLS LAST, v.episode_number NULLS LAST, v.title`,
+      [id]
+    ),
+    query(
+      `SELECT v.id, v.title, v.series_id, s.title AS series_title, v.season_number, v.episode_number, v.is_published,
+         active.contract_id AS active_contract_id, l.company_name AS active_company
+       FROM videos v LEFT JOIN series s ON s.id = v.series_id
+       LEFT JOIN contract_titles active ON active.video_id = v.id AND active.removed_at IS NULL
+       LEFT JOIN licensing_contracts lc ON lc.id = active.contract_id
+       LEFT JOIN licensors l ON l.id = lc.licensor_id
+       ORDER BY s.title NULLS FIRST, v.season_number NULLS LAST, v.episode_number NULLS LAST, v.title`
+    ),
+  ]);
+  return c.json({ entries: entries.rows, videos: videos.rows });
+});
+
+app.post("/api/admin/contracts/:id/titles", clerkAuth, requireAdmin, async (c) => {
+  const contract = await loadContract(Number(c.req.param("id")));
+  if (!contract) return c.json({ error: "Not found" }, 404);
+  if (contract.status !== "signed") return c.json({ error: "Titles can only be added to a signed contract." }, 409);
+  const b = await c.req.json<{ video_ids?: number[]; series_id?: number }>().catch(() => ({} as { video_ids?: number[]; series_id?: number }));
+  let ids = Array.isArray(b.video_ids) ? b.video_ids.map(Number).filter(Number.isInteger) : [];
+  if (b.series_id) {
+    const eps = await query<{ id: number }>("SELECT id FROM videos WHERE series_id = $1", [Number(b.series_id)]);
+    ids = [...new Set([...ids, ...eps.rows.map((r) => r.id)])];
+  }
+  if (!ids.length) return c.json({ error: "Pick at least one title." }, 400);
+
+  const actor = c.get("user").email;
+  const added: { id: number; title: string }[] = [];
+  const skipped: string[] = [];
+  for (const videoId of ids) {
+    const v = await query<{ title: string; active_contract_id: number | null }>(
+      `SELECT v.title, ct.contract_id AS active_contract_id FROM videos v
+       LEFT JOIN contract_titles ct ON ct.video_id = v.id AND ct.removed_at IS NULL WHERE v.id = $1`, [videoId]);
+    if (!v.rows[0]) continue;
+    if (v.rows[0].active_contract_id) {
+      skipped.push(`${v.rows[0].title}: already in contract #${v.rows[0].active_contract_id}`);
+      continue;
+    }
+    try {
+      await query("INSERT INTO contract_titles (contract_id, video_id, added_by) VALUES ($1, $2, $3)", [contract.id, videoId, actor]);
+      added.push({ id: videoId, title: v.rows[0].title });
+    } catch {
+      skipped.push(`${v.rows[0].title}: already in a catalog`); // lost a race to the one-active index
+    }
+  }
+  if (added.length) {
+    const emailed = await sendCatalogNotice(contract, "added", added.map((a) => a.title));
+    if (emailed) {
+      await query(
+        "UPDATE contract_titles SET added_notice_sent_at = NOW() WHERE contract_id = $1 AND video_id = ANY($2::int[]) AND removed_at IS NULL",
+        [contract.id, added.map((a) => a.id)]
+      );
+    }
+    await logContractEvent(contract.id, "titles_added", actor, { titles: added.map((a) => a.title), noticeEmailed: emailed });
+  }
+  return c.json({ added: added.length, skipped });
+});
+
+app.post("/api/admin/contracts/:id/titles/:entryId/remove", clerkAuth, requireAdmin, async (c) => {
+  const contract = await loadContract(Number(c.req.param("id")));
+  if (!contract) return c.json({ error: "Not found" }, 404);
+  const actor = c.get("user").email;
+  const removed = await query<{ video_id: number }>(
+    `UPDATE contract_titles SET removed_at = NOW(), removed_by = $3
+     WHERE id = $2 AND contract_id = $1 AND removed_at IS NULL RETURNING video_id`,
+    [contract.id, Number(c.req.param("entryId")), actor]
+  );
+  if (!removed.rows.length) return c.json({ error: "That title isn't active in this contract." }, 404);
+  const title = (await query<{ title: string }>("SELECT title FROM videos WHERE id = $1", [removed.rows[0].video_id])).rows[0]?.title ?? "A title";
+  const emailed = await sendCatalogNotice(contract, "removed", [title]);
+  if (emailed) await query("UPDATE contract_titles SET removed_notice_sent_at = NOW() WHERE id = $1", [Number(c.req.param("entryId"))]);
+  await logContractEvent(contract.id, "title_removed", actor, { title, noticeEmailed: emailed });
+  return c.json({ removed: true });
+});
+
 // Public signing endpoints: the private link's token is the only credential.
 async function contractForToken(token: string) {
   if (!token || token.length < 20) return null;

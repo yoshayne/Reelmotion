@@ -767,5 +767,22 @@ export async function runMigrations() {
     )
   `);
 
+  // Titles in each licensor's catalog, with the window they were on the service (earns only inside it).
+  await query(`
+    CREATE TABLE IF NOT EXISTS contract_titles (
+      id SERIAL PRIMARY KEY,
+      contract_id INTEGER NOT NULL REFERENCES licensing_contracts(id) ON DELETE RESTRICT,
+      video_id INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+      added_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      removed_at TIMESTAMPTZ,
+      added_by TEXT,
+      removed_by TEXT,
+      added_notice_sent_at TIMESTAMPTZ,
+      removed_notice_sent_at TIMESTAMPTZ
+    )
+  `);
+  await query(`CREATE UNIQUE INDEX IF NOT EXISTS contract_titles_one_active_idx ON contract_titles (video_id) WHERE removed_at IS NULL`);
+  await query(`CREATE INDEX IF NOT EXISTS contract_titles_contract_idx ON contract_titles (contract_id)`);
+
   console.log("DB migrations complete.");
 }

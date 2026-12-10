@@ -8,6 +8,8 @@ interface CatalogRight {
   name: string;
   royalty_percent: number;
   payout: number;
+  source: "manual" | "contract";
+  contract_id: number | null;
 }
 
 interface CatalogVideo {
@@ -27,6 +29,8 @@ interface CatalogVideo {
   agreement_signed_at: string | null;
   eligible: boolean;
   ineligible_reason: string | null;
+  contract_id: number | null;
+  contract_company: string | null;
 }
 
 const COMPENSATION_LABELS: Record<string, string> = {
@@ -258,6 +262,8 @@ function VideoRow({
   const [attaching, setAttaching] = useState(false);
   const [editingAgreement, setEditingAgreement] = useState(false);
   const [removing, setRemoving] = useState<number | null>(null);
+  // Titles that are or were in a licensor's catalog take their terms from that contract.
+  const managedByContract = video.contract_id !== null || video.ineligible_reason === "Not in a licensor's catalog this month";
 
   const remove = async (rightId: number) => {
     setRemoving(rightId);
@@ -280,7 +286,9 @@ function VideoRow({
           </p>
           <p className={`text-xs mt-0.5 ${video.eligible ? "text-emerald-400" : "text-gray-500"}`}>
             {video.eligible
-              ? `In the filmmaker pool · agreement signed ${video.agreement_signed_at}`
+              ? video.contract_id
+                ? `In ${video.contract_company ?? "a licensor"}'s catalog · contract #${video.contract_id} signed ${video.agreement_signed_at}`
+                : `In the filmmaker pool · agreement signed ${video.agreement_signed_at}`
               : `${COMPENSATION_LABELS[video.effective_compensation_type] ?? "Not in pool"} · ${video.ineligible_reason}`}
           </p>
           <div className="flex items-center gap-2 mt-1.5">
@@ -298,22 +306,29 @@ function VideoRow({
         {video.rights.map((r) => (
           <span key={r.id} className="inline-flex items-center gap-1.5 text-xs bg-gray-800 rounded-full pl-2.5 pr-1 py-1">
             {r.name} · {r.royalty_percent}% · <span className="text-emerald-400">{currency(r.payout)}</span>
-            <button
-              onClick={() => remove(r.id)}
-              disabled={removing === r.id}
-              aria-label={`Remove ${r.name} from ${video.title}`}
-              className="p-0.5 rounded-full hover:bg-gray-700 disabled:opacity-40"
-            >
-              <X className="w-3 h-3" />
-            </button>
+            {r.source === "contract" ? (
+              <span className="pr-1.5 text-gray-400">contract #{r.contract_id}</span>
+            ) : (
+              <button
+                onClick={() => remove(r.id)}
+                disabled={removing === r.id}
+                aria-label={`Remove ${r.name} from ${video.title}`}
+                className="p-0.5 rounded-full hover:bg-gray-700 disabled:opacity-40"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
           </span>
         ))}
-        {!attaching && video.assigned_percent < 100 && (
+        {managedByContract && (
+          <span className="text-xs text-gray-500">Managed in Acquisitions</span>
+        )}
+        {!managedByContract && !attaching && video.assigned_percent < 100 && (
           <button onClick={() => setAttaching(true)} className="inline-flex items-center gap-1 text-xs text-red-400 hover:text-red-300">
             <Plus className="w-3 h-3" /> Attach person
           </button>
         )}
-        {!editingAgreement && (
+        {!managedByContract && !editingAgreement && (
           <button onClick={() => setEditingAgreement(true)} className="text-xs text-gray-400 hover:text-white">
             Agreement
           </button>

@@ -35,11 +35,13 @@ export function monthHasEnded(period: string): boolean {
 }
 
 export interface PeriodRight {
-  id: number;
+  id: number; // video_rights id, or minus the contract_titles id for contract-derived rights
   rights_holder_id: number;
   name: string;
   royalty_percent: number;
   payout_cents: number;
+  source: "manual" | "contract";
+  contract_id: number | null;
 }
 
 export interface PeriodTitle {
@@ -64,6 +66,8 @@ export interface PeriodTitle {
   reelmotion_cents: number;
   filmmaker_percent: number;
   rights: PeriodRight[];
+  contract_id: number | null;
+  contract_company: string | null;
 }
 
 export interface PeriodCalculation {
@@ -121,12 +125,40 @@ export async function computePeriod(period: string): Promise<PeriodCalculation> 
     query<{ id: number; video_id: number; rights_holder_id: number; name: string; royalty_percent: number }>(
       `SELECT vr.id, vr.video_id, vr.rights_holder_id, rh.name, vr.royalty_percent
        FROM video_rights vr JOIN rights_holders rh ON rh.id = vr.rights_holder_id ORDER BY rh.name, vr.id`),
+    // Titles in a licensor's catalog only count viewing on days they were in it (added day included,
+    // removal day excluded); other titles count all qualified viewing in the month.
     query<{ video_id: number; tracked: string; estimated: string }>(
-      `SELECT video_id,
-         COALESCE(SUM(seconds) FILTER (WHERE source = 'tracked'), 0)::text AS tracked,
-         COALESCE(SUM(seconds) FILTER (WHERE source = 'estimated'), 0)::text AS estimated
-       FROM qualified_watch_daily WHERE day >= $1::date AND day < $2::date GROUP BY video_id`, params),
+      `SELECT q.video_id,
+         COALESCE(SUM(q.seconds) FILTER (WHERE q.source = 'tracked'), 0)::text AS tracked,
+         COALESCE(SUM(q.seconds) FILTER (WHERE q.source = 'estimated'), 0)::text AS estimated
+       FROM qualified_watch_daily q
+       WHERE q.day >= $1::date AND q.day < $2::date
+         AND (
+           NOT EXISTS (SELECT 1 FROM contract_titles ct WHERE ct.video_id = q.video_id)
+           OR EXISTS (
+             SELECT 1 FROM contract_titles ct JOIN licensing_contracts lc ON lc.id = ct.contract_id
+             WHERE ct.video_id = q.video_id AND lc.status = 'signed'
+               AND q.day >= (ct.added_at AT TIME ZONE 'UTC')::date
+               AND (ct.removed_at IS NULL OR q.day < (ct.removed_at AT TIME ZONE 'UTC')::date)
+           )
+         )
+       GROUP BY q.video_id`, params),
   ]);
+
+  // The contract terms that apply to each catalog title during this month (latest entry wins).
+  const [contractEntries, contractVideos] = await Promise.all([
+    query<{ entry_id: number; video_id: number; contract_id: number; revenue_share_percent: string; signed_at: string; rights_holder_id: number | null; company_name: string }>(
+      `SELECT DISTINCT ON (ct.video_id) ct.id AS entry_id, ct.video_id, ct.contract_id, lc.revenue_share_percent,
+         TO_CHAR(lc.signed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS signed_at, l.rights_holder_id, l.company_name
+       FROM contract_titles ct
+       JOIN licensing_contracts lc ON lc.id = ct.contract_id
+       JOIN licensors l ON l.id = lc.licensor_id
+       WHERE lc.status = 'signed' AND ct.added_at < $2 AND (ct.removed_at IS NULL OR ct.removed_at > $1)
+       ORDER BY ct.video_id, ct.added_at DESC`, params),
+    query<{ video_id: number }>("SELECT DISTINCT video_id FROM contract_titles"),
+  ]);
+  const contractByVideo = new Map(contractEntries.rows.map((e) => [e.video_id, e]));
+  const everInCatalog = new Set(contractVideos.rows.map((r) => r.video_id));
 
   const issues: PeriodCalculation["issues"] = [];
 
@@ -161,6 +193,41 @@ export async function computePeriod(period: string): Promise<PeriodCalculation> 
   const viewingByVideo = new Map(viewing.rows.map((v) => [v.video_id, v]));
 
   const titles: PeriodTitle[] = videos.rows.map((v) => {
+    const view = viewingByVideo.get(v.id);
+    const tracked = Number(view?.tracked ?? 0);
+    const estimated = Number(view?.estimated ?? 0);
+    const base = {
+      ...v,
+      qualified_seconds: tracked + estimated,
+      estimated_seconds: estimated,
+      share: 0,
+      attributed_cents: 0,
+      filmmaker_cents: 0,
+      reelmotion_cents: 0,
+    };
+
+    // A licensor contract, when one covers the title, decides who is paid and at what share.
+    const entry = contractByVideo.get(v.id);
+    if (entry || everInCatalog.has(v.id)) {
+      const pct = entry ? Number(entry.revenue_share_percent) : 0;
+      return {
+        ...base,
+        effective_compensation_type: "filmmaker_watch_hour_share" as CompensationType,
+        agreement_signed_at: entry?.signed_at ?? v.agreement_signed_at,
+        agreement_reference: entry ? `Contract #${entry.contract_id}` : v.agreement_reference,
+        eligible: !!entry && !!entry.rights_holder_id,
+        ineligible_reason: !entry ? "Not in a licensor's catalog this month"
+          : !entry.rights_holder_id ? "Licensor has no payee record" : null,
+        filmmaker_percent: pct,
+        contract_id: entry?.contract_id ?? null,
+        contract_company: entry?.company_name ?? null,
+        rights: entry && entry.rights_holder_id ? [{
+          id: -entry.entry_id, rights_holder_id: entry.rights_holder_id, name: entry.company_name,
+          royalty_percent: pct, payout_cents: 0, source: "contract" as const, contract_id: entry.contract_id,
+        }] : [],
+      };
+    }
+
     const vRights = rightsByVideo.get(v.id) ?? [];
     const pct = vRights.reduce((s, r) => s + Number(r.royalty_percent), 0);
     // Titles with a filmmaker attached default to the filmmaker pool until told otherwise.
@@ -172,24 +239,17 @@ export async function computePeriod(period: string): Promise<PeriodCalculation> 
     else if (!v.agreement_signed_at) reason = "Agreement not marked as signed";
     else if (new Date(v.agreement_signed_at) >= end) reason = "Agreement signed after this month";
     else if (pct > 100) reason = `Royalty percentages add up to ${pct}%`;
-    const view = viewingByVideo.get(v.id);
-    const tracked = Number(view?.tracked ?? 0);
-    const estimated = Number(view?.estimated ?? 0);
     return {
-      ...v,
+      ...base,
       effective_compensation_type: effectiveType,
       eligible: reason === null,
       ineligible_reason: reason,
-      qualified_seconds: tracked + estimated,
-      estimated_seconds: estimated,
-      share: 0,
-      attributed_cents: 0,
-      filmmaker_cents: 0,
-      reelmotion_cents: 0,
       filmmaker_percent: pct,
+      contract_id: null,
+      contract_company: null,
       rights: vRights.map((r) => ({
         id: r.id, rights_holder_id: r.rights_holder_id, name: r.name,
-        royalty_percent: Number(r.royalty_percent), payout_cents: 0,
+        royalty_percent: Number(r.royalty_percent), payout_cents: 0, source: "manual" as const, contract_id: null,
       })),
     };
   });
@@ -362,8 +422,11 @@ export async function computeCatalog(period: string) {
       rights: t0.rights.map((r) => ({
         id: r.id, rights_holder_id: r.rights_holder_id, name: r.name,
         royalty_percent: r.royalty_percent, payout: (t.rightsTotals.get(r.id) ?? 0) / 100,
+        source: r.source, contract_id: r.contract_id,
       })),
       assigned_percent: round(t0.filmmaker_percent, 1),
+      contract_id: t0.contract_id,
+      contract_company: t0.contract_company,
     };
   });
 
