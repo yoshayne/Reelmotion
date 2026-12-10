@@ -23,12 +23,44 @@ interface Signed {
 
 const input = "w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-2.5 text-sm text-white focus:outline-none focus:border-red-600";
 
+const US_STATES = [
+  "Alabama", "Alaska", "Arizona", "Arkansas", "California", "Colorado", "Connecticut", "Delaware", "District of Columbia",
+  "Florida", "Georgia", "Hawaii", "Idaho", "Illinois", "Indiana", "Iowa", "Kansas", "Kentucky", "Louisiana", "Maine",
+  "Maryland", "Massachusetts", "Michigan", "Minnesota", "Mississippi", "Missouri", "Montana", "Nebraska", "Nevada",
+  "New Hampshire", "New Jersey", "New Mexico", "New York", "North Carolina", "North Dakota", "Ohio", "Oklahoma", "Oregon",
+  "Pennsylvania", "Rhode Island", "South Carolina", "South Dakota", "Tennessee", "Texas", "Utah", "Vermont", "Virginia",
+  "Washington", "West Virginia", "Wisconsin", "Wyoming", "Puerto Rico",
+];
+
+// How each business type reads in the contract's Deal Terms.
+const ENTITY_TYPES: { value: string; label: string; phrase: (place: string) => string }[] = [
+  { value: "llc", label: "Limited liability company (LLC)", phrase: (p) => `${p} limited liability company` },
+  { value: "corporation", label: "Corporation (including S corp)", phrase: (p) => `${p} corporation` },
+  { value: "nonprofit", label: "Nonprofit corporation", phrase: (p) => `${p} nonprofit corporation` },
+  { value: "partnership", label: "General partnership", phrase: (p) => `${p} general partnership` },
+  { value: "lp", label: "Limited partnership (LP)", phrase: (p) => `${p} limited partnership` },
+  { value: "llp", label: "Limited liability partnership (LLP)", phrase: (p) => `${p} limited liability partnership` },
+  { value: "sole", label: "Sole proprietor", phrase: (p) => `sole proprietor based in ${p}` },
+  { value: "individual", label: "Individual (not a business)", phrase: (p) => `individual residing in ${p}` },
+];
+
+function describeEntity(state: string, type: string): string {
+  const t = ENTITY_TYPES.find((e) => e.value === type);
+  if (!t || !state) return "";
+  if (state === "Outside the United States") {
+    return type === "sole" || type === "individual" ? `${t.phrase("a country outside the United States")}` : `${t.phrase("").trim()} organized outside the United States`;
+  }
+  return t.phrase(state);
+}
+
 // Public page reached from the private link ReelMotion emails to a licensor.
 export default function ContractSign() {
   const { token = "" } = useParams<{ token: string }>();
   const [data, setData] = useState<Awaiting | Signed | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [form, setForm] = useState({ entity_description: "", address: "", contact_name: "", signer_name: "", signer_title: "", agree: false });
+  const [entityState, setEntityState] = useState("");
+  const [entityType, setEntityType] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
@@ -61,7 +93,7 @@ export default function ContractSign() {
       const r = await fetch(`/api/contracts/sign/${encodeURIComponent(token)}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(form),
+        body: JSON.stringify({ ...form, entity_description: describeEntity(entityState, entityType) }),
       });
       const body = await r.json();
       if (!r.ok) throw new Error(body.error ?? "Couldn't sign. Try again.");
@@ -121,8 +153,19 @@ export default function ContractSign() {
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="text-sm space-y-1">
-                  <span className="text-gray-400">Type of entity and state</span>
-                  <input required value={form.entity_description} onChange={set("entity_description")} placeholder="e.g. Georgia limited liability company" className={input} />
+                  <span className="text-gray-400">State where your business is registered</span>
+                  <select required value={entityState} onChange={(e) => setEntityState(e.target.value)} className={input}>
+                    <option value="">Select a state</option>
+                    {US_STATES.map((s) => <option key={s} value={s}>{s}</option>)}
+                    <option value="Outside the United States">Outside the United States</option>
+                  </select>
+                </label>
+                <label className="text-sm space-y-1">
+                  <span className="text-gray-400">Type of business</span>
+                  <select required value={entityType} onChange={(e) => setEntityType(e.target.value)} className={input}>
+                    <option value="">Select a type</option>
+                    {ENTITY_TYPES.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
+                  </select>
                 </label>
                 <label className="text-sm space-y-1">
                   <span className="text-gray-400">Primary contact name</span>
