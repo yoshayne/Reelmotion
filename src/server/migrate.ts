@@ -708,5 +708,64 @@ export async function runMigrations() {
     END $$;
   `);
 
+  // ── Content acquisition: licensors, catalog-license contracts, e-signature audit trail ──
+  await query(`
+    CREATE TABLE IF NOT EXISTS licensors (
+      id SERIAL PRIMARY KEY,
+      company_name TEXT NOT NULL,
+      entity_description TEXT,
+      address TEXT,
+      contact_name TEXT,
+      contact_email TEXT NOT NULL,
+      rights_holder_id INTEGER REFERENCES rights_holders(id) ON DELETE SET NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  await query(`
+    CREATE TABLE IF NOT EXISTS licensing_contracts (
+      id SERIAL PRIMARY KEY,
+      licensor_id INTEGER NOT NULL REFERENCES licensors(id) ON DELETE RESTRICT,
+      status TEXT NOT NULL DEFAULT 'draft',
+      template_version TEXT NOT NULL,
+      revenue_share_percent NUMERIC(5,2) NOT NULL DEFAULT 60,
+      effective_date DATE,
+      term_years INTEGER NOT NULL DEFAULT 2,
+      territory TEXT NOT NULL DEFAULT 'Worldwide',
+      exclusivity TEXT NOT NULL DEFAULT 'Non-exclusive',
+      governing_state TEXT NOT NULL DEFAULT 'California',
+      payment_method TEXT NOT NULL DEFAULT 'ACH',
+      minimum_payout_cents INTEGER NOT NULL DEFAULT 2500,
+      invite_token_hash TEXT,
+      invite_expires_at TIMESTAMPTZ,
+      sent_at TIMESTAMPTZ,
+      first_viewed_at TIMESTAMPTZ,
+      signed_at TIMESTAMPTZ,
+      signer_name TEXT,
+      signer_title TEXT,
+      signer_email TEXT,
+      signer_ip TEXT,
+      signer_user_agent TEXT,
+      signed_html TEXT,
+      signed_hash TEXT,
+      voided_at TIMESTAMPTZ,
+      created_by TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  await query(`CREATE UNIQUE INDEX IF NOT EXISTS licensing_contracts_token_idx ON licensing_contracts (invite_token_hash) WHERE invite_token_hash IS NOT NULL`);
+  await query(`
+    CREATE TABLE IF NOT EXISTS contract_events (
+      id SERIAL PRIMARY KEY,
+      contract_id INTEGER NOT NULL REFERENCES licensing_contracts(id) ON DELETE CASCADE,
+      action TEXT NOT NULL,
+      actor TEXT,
+      details JSONB,
+      ip TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+
   console.log("DB migrations complete.");
 }

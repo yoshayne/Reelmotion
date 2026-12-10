@@ -5,7 +5,7 @@ import { apiFetch } from "@/react-app/utils/api";
 import {
   Film, Layers, Image, Users, Star, AlignLeft, Megaphone, BarChart2, MessageSquare,
   DollarSign, Clock, UserPlus, PieChart, Target, Banknote, Mail, Sparkles, UserX,
-  AlertTriangle, RefreshCw, TrendingUp, Percent, ChevronRight, UserCheck,
+  AlertTriangle, RefreshCw, TrendingUp, Percent, ChevronRight, UserCheck, FileSignature,
 } from "lucide-react";
 import {
   AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip,
@@ -250,6 +250,7 @@ export default function AdminDashboard() {
     { to: detail("signups", "all"), icon: UserPlus, label: "All Sign-ups", count: data?.snapshot.accounts },
     { to: "/admin/analytics/content", icon: PieChart, label: "Content Analytics", count: null },
     { to: "/admin/analytics/acquisition", icon: Target, label: "Acquisition & Conversion", count: null },
+    { to: "/admin/acquisitions", icon: FileSignature, label: "Acquisitions", count: null },
     { to: "/admin/royalties", icon: Banknote, label: "Royalty Engine", count: null },
     { to: "/admin/videos", icon: Film, label: "Videos", count: data?.snapshot.videos },
     { to: "/admin/series", icon: Layers, label: "Series", count: data?.snapshot.series },

@@ -62,6 +62,10 @@ import { listCampaigns, sendTestCampaign, sendCampaign, verifyUnsubscribeToken }
 import { overview, details, parseRange, DETAIL_METRICS, type DetailMetric } from "./analytics.js";
 import { computeCatalog, computePeriod, parsePeriod, periodCalculation, isMonth, monthHasEnded, COMPENSATION_TYPES } from "./royalties.js";
 import { recordQualifiedViewing } from "./viewing.js";
+import {
+  CONTRACT_SELECT, CONTRACT_TEMPLATE_VERSION, INVITE_DAYS, type ContractRow,
+  hashToken, logContractEvent, newInviteToken, renderContractHtml, sha256,
+} from "./contracts.js";
 import { enrichPayments, invoiceTaxCents, syncRecentRefunds, syncRefundsForCharge } from "./ledger.js";
 import { isReelmotionEvent, isReelmotionInvoice, isReelmotionSubscription } from "./stripeScope.js";
 import { uploadFile, getPublicUrl, getSignedDownloadUrl, listFiles, logStorageError, STORAGE_VERSION } from "./storage.js";
@@ -1779,6 +1783,245 @@ app.post("/api/admin/stripe/sync", clerkAuth, requireAdmin, async (c) => {
     syncStripePayments().catch((err) => ({ checked: 0, otherBusiness: 0, newlyRecorded: 0, totalRecorded: 0, errors: [errorText(err)] })),
   ]);
   return c.json({ subscriptions, payments });
+});
+
+// ─── Content acquisition: contracts and e-signature ─────────────────────────
+
+const clientIp = (c: Context) => (c.req.header("x-forwarded-for") ?? "").split(",")[0].trim() || null;
+
+interface ContractInput {
+  company_name?: string; contact_email?: string; contact_name?: string;
+  revenue_share_percent?: number; effective_date?: string | null; term_years?: number;
+  territory?: string; exclusivity?: string; governing_state?: string; payment_method?: string;
+  minimum_payout_cents?: number;
+}
+
+function validateContractInput(b: ContractInput, requireLicensor: boolean): string | null {
+  if (requireLicensor) {
+    if (!b.company_name?.trim()) return "Enter the company name.";
+    if (!b.contact_email?.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(b.contact_email.trim())) return "Enter a valid contact email.";
+  }
+  if (b.revenue_share_percent !== undefined && !(b.revenue_share_percent > 0 && b.revenue_share_percent < 100)) {
+    return "Revenue share must be between 1 and 99%.";
+  }
+  if (b.term_years !== undefined && !(Number.isInteger(b.term_years) && b.term_years >= 1 && b.term_years <= 10)) return "Term must be 1–10 years.";
+  if (b.effective_date && !/^\d{4}-\d{2}-\d{2}$/.test(b.effective_date)) return "Effective date must look like 2026-12-01.";
+  if (b.minimum_payout_cents !== undefined && !(b.minimum_payout_cents >= 0)) return "Minimum payout can't be negative.";
+  return null;
+}
+
+async function loadContract(id: number): Promise<ContractRow | null> {
+  const r = await query<ContractRow>(`${CONTRACT_SELECT} WHERE c.id = $1`, [id]);
+  return r.rows[0] ?? null;
+}
+
+app.get("/api/admin/contracts", clerkAuth, requireAdmin, async (c) => {
+  const r = await query<ContractRow>(`${CONTRACT_SELECT} ORDER BY c.created_at DESC`);
+  return c.json(r.rows);
+});
+
+app.post("/api/admin/contracts", clerkAuth, requireAdmin, async (c) => {
+  const b = await c.req.json<ContractInput>().catch(() => ({} as ContractInput));
+  const invalid = validateContractInput(b, true);
+  if (invalid) return c.json({ error: invalid }, 400);
+  const licensor = await query<{ id: number }>(
+    "INSERT INTO licensors (company_name, contact_email, contact_name) VALUES ($1, $2, $3) RETURNING id",
+    [b.company_name!.trim(), b.contact_email!.trim().toLowerCase(), b.contact_name?.trim() || null]
+  );
+  const contract = await query<{ id: number }>(
+    `INSERT INTO licensing_contracts (licensor_id, template_version, revenue_share_percent, effective_date, term_years,
+       territory, exclusivity, governing_state, payment_method, minimum_payout_cents, created_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
+    [licensor.rows[0].id, CONTRACT_TEMPLATE_VERSION, b.revenue_share_percent ?? 60, b.effective_date || null, b.term_years ?? 2,
+      b.territory?.trim() || "Worldwide", b.exclusivity?.trim() || "Non-exclusive", b.governing_state?.trim() || "California",
+      b.payment_method?.trim() || "ACH", b.minimum_payout_cents ?? 2500, c.get("user").email]
+  );
+  await logContractEvent(contract.rows[0].id, "created", c.get("user").email);
+  return c.json({ id: contract.rows[0].id }, 201);
+});
+
+app.get("/api/admin/contracts/:id", clerkAuth, requireAdmin, async (c) => {
+  const contract = await loadContract(Number(c.req.param("id")));
+  if (!contract) return c.json({ error: "Not found" }, 404);
+  const [events, signed] = await Promise.all([
+    query("SELECT action, actor, details, ip, created_at FROM contract_events WHERE contract_id = $1 ORDER BY created_at DESC", [contract.id]),
+    query<{ signed_html: string | null; signer_ip: string | null }>("SELECT signed_html, signer_ip FROM licensing_contracts WHERE id = $1", [contract.id]),
+  ]);
+  return c.json({
+    contract,
+    html: signed.rows[0]?.signed_html ?? renderContractHtml(contract),
+    signerIp: signed.rows[0]?.signer_ip ?? null,
+    events: events.rows,
+  });
+});
+
+app.put("/api/admin/contracts/:id", clerkAuth, requireAdmin, async (c) => {
+  const contract = await loadContract(Number(c.req.param("id")));
+  if (!contract) return c.json({ error: "Not found" }, 404);
+  if (contract.status === "signed" || contract.status === "void") return c.json({ error: "Signed or voided contracts can't be edited." }, 409);
+  const b = await c.req.json<ContractInput>().catch(() => ({} as ContractInput));
+  const invalid = validateContractInput(b, false);
+  if (invalid) return c.json({ error: invalid }, 400);
+  await query(
+    `UPDATE licensors SET company_name = COALESCE($2, company_name), contact_email = COALESCE($3, contact_email),
+       contact_name = COALESCE($4, contact_name), updated_at = NOW() WHERE id = $1`,
+    [contract.licensor_id, b.company_name?.trim() || null, b.contact_email?.trim().toLowerCase() || null, b.contact_name?.trim() || null]
+  );
+  await query(
+    `UPDATE licensing_contracts SET revenue_share_percent = COALESCE($2, revenue_share_percent),
+       effective_date = CASE WHEN $3::text = 'clear' THEN NULL ELSE COALESCE($3::date, effective_date) END,
+       term_years = COALESCE($4, term_years), territory = COALESCE($5, territory), exclusivity = COALESCE($6, exclusivity),
+       governing_state = COALESCE($7, governing_state), payment_method = COALESCE($8, payment_method),
+       minimum_payout_cents = COALESCE($9, minimum_payout_cents), updated_at = NOW()
+     WHERE id = $1`,
+    [contract.id, b.revenue_share_percent ?? null, b.effective_date === null ? "clear" : b.effective_date || null,
+      b.term_years ?? null, b.territory?.trim() || null, b.exclusivity?.trim() || null, b.governing_state?.trim() || null,
+      b.payment_method?.trim() || null, b.minimum_payout_cents ?? null]
+  );
+  await logContractEvent(contract.id, "edited", c.get("user").email, b);
+  return c.json({ updated: true });
+});
+
+app.post("/api/admin/contracts/:id/send", clerkAuth, requireAdmin, async (c) => {
+  const contract = await loadContract(Number(c.req.param("id")));
+  if (!contract) return c.json({ error: "Not found" }, 404);
+  if (contract.status === "signed" || contract.status === "void") return c.json({ error: "This contract is already signed or voided." }, 409);
+  const invite = newInviteToken();
+  await query(
+    `UPDATE licensing_contracts SET status = 'sent', invite_token_hash = $2, invite_expires_at = $3, sent_at = NOW(), updated_at = NOW()
+     WHERE id = $1`,
+    [contract.id, invite.hash, invite.expiresAt.toISOString()]
+  );
+  const link = `${APP_URL}/sign/${invite.token}`;
+  const emailed = await email.send(
+    contract.contact_email,
+    `ReelMotion content agreement for ${contract.company_name}`,
+    email.layout(`
+      <div class="card">
+        <h1>Your ReelMotion content agreement</h1>
+        <p>ReelMotion has prepared a content acquisition agreement for ${contract.company_name.replace(/[<>&"]/g, "")} with a ${Number(contract.revenue_share_percent)}% revenue share.</p>
+        <p>Review the agreement, add your company details and sign online. This private link expires in ${INVITE_DAYS} days.</p>
+        <a class="btn" href="${link}">Review and sign</a>
+      </div>`)
+  );
+  await logContractEvent(contract.id, "sent", c.get("user").email, { to: contract.contact_email, emailed, expires: invite.expiresAt });
+  return c.json({ link, emailed, expiresAt: invite.expiresAt });
+});
+
+app.post("/api/admin/contracts/:id/void", clerkAuth, requireAdmin, async (c) => {
+  const contract = await loadContract(Number(c.req.param("id")));
+  if (!contract) return c.json({ error: "Not found" }, 404);
+  if (contract.status === "signed") return c.json({ error: "Signed contracts can't be voided here; terminate under the agreement instead." }, 409);
+  await query("UPDATE licensing_contracts SET status = 'void', voided_at = NOW(), invite_token_hash = NULL, updated_at = NOW() WHERE id = $1", [contract.id]);
+  await logContractEvent(contract.id, "voided", c.get("user").email);
+  return c.json({ voided: true });
+});
+
+// Public signing endpoints: the private link's token is the only credential.
+async function contractForToken(token: string) {
+  if (!token || token.length < 20) return null;
+  const r = await query<ContractRow & { invite_expires_at: string | null; signed_html: string | null }>(
+    `${CONTRACT_SELECT.replace("SELECT c.id,", "SELECT c.invite_expires_at, c.signed_html, c.id,")} WHERE c.invite_token_hash = $1`,
+    [hashToken(token)]
+  );
+  return r.rows[0] ?? null;
+}
+
+app.get("/api/contracts/sign/:token", async (c) => {
+  const contract = await contractForToken(c.req.param("token"));
+  if (!contract || contract.status === "void") return c.json({ error: "This link isn't valid. Ask ReelMotion for a new one." }, 404);
+  if (contract.status === "signed") {
+    return c.json({ status: "signed", signedAt: contract.signed_at, signerName: contract.signer_name, hash: contract.signed_hash, html: contract.signed_html });
+  }
+  if (contract.invite_expires_at && new Date(contract.invite_expires_at) < new Date()) {
+    return c.json({ error: "This link has expired. Ask ReelMotion to send a new one." }, 410);
+  }
+  if (!contract.first_viewed_at) {
+    await query("UPDATE licensing_contracts SET first_viewed_at = NOW() WHERE id = $1", [contract.id]);
+    await logContractEvent(contract.id, "viewed", contract.contact_email, null, clientIp(c));
+  }
+  return c.json({
+    status: "awaiting_signature",
+    companyName: contract.company_name,
+    contactEmail: contract.contact_email,
+    contactName: contract.contact_name,
+    entityDescription: contract.entity_description,
+    address: contract.address,
+    revenueSharePercent: Number(contract.revenue_share_percent),
+    html: renderContractHtml(contract),
+  });
+});
+
+app.post("/api/contracts/sign/:token", async (c) => {
+  const contract = await contractForToken(c.req.param("token"));
+  if (!contract || contract.status !== "sent") return c.json({ error: "This contract can't be signed with this link." }, 404);
+  if (contract.invite_expires_at && new Date(contract.invite_expires_at) < new Date()) {
+    return c.json({ error: "This link has expired. Ask ReelMotion to send a new one." }, 410);
+  }
+  const b = await c.req.json<{
+    entity_description?: string; address?: string; contact_name?: string;
+    signer_name?: string; signer_title?: string; agree?: boolean;
+  }>().catch(() => ({} as Record<string, never>));
+  const need = (v: string | undefined) => (v ?? "").trim().slice(0, 300);
+  const fields = {
+    entity: need(b.entity_description), address: need(b.address), contact: need(b.contact_name),
+    signer: need(b.signer_name), title: need(b.signer_title),
+  };
+  if (!fields.entity || !fields.address || !fields.contact) return c.json({ error: "Fill in your company details." }, 400);
+  if (!fields.signer || !fields.title) return c.json({ error: "Type your full name and title to sign." }, 400);
+  if (b.agree !== true) return c.json({ error: "Agree to sign electronically to continue." }, 400);
+
+  await query(
+    "UPDATE licensors SET entity_description = $2, address = $3, contact_name = $4, updated_at = NOW() WHERE id = $1",
+    [contract.licensor_id, fields.entity, fields.address, fields.contact]
+  );
+  const today = new Date().toISOString().slice(0, 10);
+  await query("UPDATE licensing_contracts SET effective_date = COALESCE(effective_date, $2::date) WHERE id = $1", [contract.id, today]);
+  const fresh = (await loadContract(contract.id))!;
+  const signedHtml = renderContractHtml(fresh);
+  const hash = sha256(signedHtml);
+  const ip = clientIp(c);
+  const ua = (c.req.header("user-agent") ?? "").slice(0, 500);
+
+  // Guarded on status so a double submit can't sign twice.
+  const signed = await query(
+    `UPDATE licensing_contracts SET status = 'signed', signed_at = NOW(), signer_name = $2, signer_title = $3,
+       signer_email = $4, signer_ip = $5, signer_user_agent = $6, signed_html = $7, signed_hash = $8, updated_at = NOW()
+     WHERE id = $1 AND status = 'sent' RETURNING signed_at`,
+    [contract.id, fields.signer, fields.title, contract.contact_email, ip, ua, signedHtml, hash]
+  );
+  if (!signed.rows.length) return c.json({ error: "This contract was already signed." }, 409);
+
+  // The licensor becomes a rights holder so the royalty engine can pay them.
+  const holder = await query<{ rights_holder_id: number | null }>("SELECT rights_holder_id FROM licensors WHERE id = $1", [contract.licensor_id]);
+  if (!holder.rows[0]?.rights_holder_id) {
+    const rh = await query<{ id: number }>(
+      "INSERT INTO rights_holders (name, email, payment_method, notes) VALUES ($1, $2, $3, $4) RETURNING id",
+      [fresh.company_name, fresh.contact_email, fresh.payment_method, `Licensor under contract #${contract.id}`]
+    );
+    await query("UPDATE licensors SET rights_holder_id = $2 WHERE id = $1", [contract.licensor_id, rh.rows[0].id]);
+  }
+
+  await logContractEvent(contract.id, "signed", fields.signer, { title: fields.title, hash, userAgent: ua }, ip);
+
+  const signedAt = new Date(signed.rows[0].signed_at).toUTCString();
+  const certificate = `<div class="card"><h1 style="font-size:16px;">Signature record</h1>
+    <div class="row"><span class="label">Signed by</span><span>${fields.signer.replace(/[<>&"]/g, "")}, ${fields.title.replace(/[<>&"]/g, "")}</span></div>
+    <div class="row"><span class="label">Email</span><span>${fresh.contact_email}</span></div>
+    <div class="row"><span class="label">Signed at</span><span>${signedAt}</span></div>
+    <div class="row"><span class="label">Document fingerprint (SHA-256)</span><span style="word-break:break-all">${hash}</span></div></div>`;
+  const copy = email.layout(`<div class="card"><h1>Signed: ReelMotion Content Acquisition Agreement</h1>
+    <p>Contract #${contract.id} with ${fresh.company_name.replace(/[<>&"]/g, "")} is signed. Keep this email as your copy.</p></div>
+    ${certificate}<div class="card" style="color:#ddd">${signedHtml}</div>`);
+  email.send(fresh.contact_email, "Your signed ReelMotion content agreement", copy).catch(() => {});
+  email.notifyAdmin(`Contract signed: ${fresh.company_name}`, "CONTRACT SIGNED", "A content agreement was signed", [
+    ["Company", fresh.company_name],
+    ["Signed by", `${fields.signer}, ${fields.title}`],
+    ["Revenue share", `${Number(fresh.revenue_share_percent)}%`],
+    ["Contract", `#${contract.id}`],
+  ]).catch(() => {});
+
+  return c.json({ status: "signed", signedAt: signed.rows[0].signed_at, hash });
 });
 
 // ─── Email Station ───────────────────────────────────────────────────────────
