@@ -47,6 +47,8 @@ export async function overview(days: number) {
       COUNT(*) FILTER (WHERE status IN ('active', 'trialing') AND cancel_at_period_end)::int AS cancel_scheduled,
       COUNT(*) FILTER (WHERE status = 'active' AND cancel_at_period_end AND plan = 'monthly')::int AS at_risk_monthly,
       COUNT(*) FILTER (WHERE status = 'active' AND cancel_at_period_end AND plan = 'yearly')::int AS at_risk_yearly,
+      COUNT(*) FILTER (WHERE status = 'trialing' AND NOT COALESCE(cancel_at_period_end, false) AND plan = 'monthly')::int AS trial_staying_monthly,
+      COUNT(*) FILTER (WHERE status = 'trialing' AND NOT COALESCE(cancel_at_period_end, false) AND plan = 'yearly')::int AS trial_staying_yearly,
       COUNT(*) FILTER (WHERE status = 'past_due')::int AS past_due,
       COUNT(*) FILTER (WHERE status IN ('active', 'trialing', 'past_due', 'canceled', 'unpaid', 'paused'))::int AS ever_members
     FROM ls`);
@@ -93,6 +95,14 @@ export async function overview(days: number) {
 
   const mrr = num(s.paying_monthly) * MONTHLY_PRICE + (num(s.paying_yearly) * YEARLY_PRICE) / 12;
   const atRiskMrr = num(s.at_risk_monthly) * MONTHLY_PRICE + (num(s.at_risk_yearly) * YEARLY_PRICE) / 12;
+  // Projected ARR: paying members who will renew, for a full year, plus trial
+  // members who haven't canceled, if they pay for one month (or the yearly plan
+  // once) after the trial, and if they stay a full year after the trial.
+  const renewingArr = (mrr - atRiskMrr) * 12;
+  const trialMonthly = num(s.trial_staying_monthly);
+  const trialYearly = num(s.trial_staying_yearly);
+  const projectedArr1Month = renewingArr + trialMonthly * MONTHLY_PRICE + trialYearly * YEARLY_PRICE;
+  const projectedArr1Year = renewingArr + trialMonthly * MONTHLY_PRICE * 12 + trialYearly * YEARLY_PRICE;
   const churnBase = num(s.paying) + num(p.churned);
 
   const period = (r: Record<string, unknown>) => ({
@@ -127,6 +137,10 @@ export async function overview(days: number) {
       mrr: round(mrr),
       arr: round(mrr * 12),
       atRiskMrr: round(atRiskMrr),
+      renewingArr: round(renewingArr),
+      trialsStaying: trialMonthly + trialYearly,
+      projectedArr1Month: round(projectedArr1Month),
+      projectedArr1Year: round(projectedArr1Year),
       videos: num(t.videos),
       series: num(t.series),
       estAllTimeWatchHours: round(num(t.est_all_time_seconds) / 3600, 1),

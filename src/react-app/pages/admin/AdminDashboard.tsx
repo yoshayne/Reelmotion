@@ -43,6 +43,10 @@ interface Overview {
     mrr: number;
     arr: number;
     atRiskMrr: number;
+    renewingArr: number;
+    trialsStaying: number;
+    projectedArr1Month: number;
+    projectedArr1Year: number;
     videos: number;
     series: number;
     estAllTimeWatchHours: number;
@@ -332,6 +336,12 @@ export default function AdminDashboard() {
                 sub="Payment failed, Stripe is retrying" icon={AlertTriangle} color="red" />
               <KPICard to={detail("signups", "all")} label="Free accounts" value={String(s.freeAccounts)}
                 sub={`${s.accounts} accounts in total`} icon={Users} color="purple" />
+              <KPICard to={detail("revenue")} label="Projected ARR · trials stay 1 month" value={money(s.projectedArr1Month)}
+                sub={`${money(s.renewingArr)} from renewing members + ${s.trialsStaying} trial${s.trialsStaying === 1 ? "" : "s"} paying once`}
+                icon={DollarSign} color="blue" />
+              <KPICard to={detail("revenue")} label="Projected ARR · trials stay 1 year" value={money(s.projectedArr1Year)}
+                sub={`${money(s.renewingArr)} from renewing members + ${s.trialsStaying} trial${s.trialsStaying === 1 ? "" : "s"} paying 12 months`}
+                icon={DollarSign} color="green" />
             </div>
 
             <h2 className="text-xs uppercase tracking-widest text-gray-500 mb-3">Last {rangeLabel}</h2>
