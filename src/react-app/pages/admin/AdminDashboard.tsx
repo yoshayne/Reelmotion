@@ -338,12 +338,48 @@ export default function AdminDashboard() {
                 sub="Payment failed, Stripe is retrying" icon={AlertTriangle} color="red" />
               <KPICard to={detail("signups", "all")} label="Free accounts" value={String(s.freeAccounts)}
                 sub={`${s.accounts} accounts in total`} icon={Users} color="purple" />
-              <KPICard to={detail("revenue")} label="Next 12 months · trials pay once, then leave" value={money(s.projectedArr1Month)}
-                sub={`${money(s.renewingArr)} current members · ${s.trialsStayingMonthly} monthly trials × $4.99 · ${s.trialsStayingYearly} yearly trials × $24.99`}
-                icon={DollarSign} color="blue" />
-              <KPICard to={detail("revenue")} label="Next 12 months · trials stay all year" value={money(s.projectedArr1Year)}
-                sub={`${money(s.renewingArr)} current members · ${s.trialsStayingMonthly} monthly trials × $59.88 · ${s.trialsStayingYearly} yearly trials × $24.99`}
-                icon={DollarSign} color="green" />
+              <div className="sm:col-span-2 lg:col-span-3 bg-gray-900/60 border border-gray-800 rounded-xl p-5">
+                <div className="flex items-start justify-between mb-3 gap-2">
+                  <div>
+                    <p className="text-sm text-gray-400">Projected revenue, next 12 months</p>
+                    <p className="text-xs text-gray-600">Trial members who haven't canceled, two ways they could go</p>
+                  </div>
+                  <div className={`p-2 rounded-lg ${COLORS.green}`}><DollarSign className="w-4 h-4" /></div>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr className="text-xs text-gray-500 text-left">
+                        <th className="py-2 pr-4 font-normal"></th>
+                        <th className="py-2 pr-4 font-normal text-right">Trials pay once, then leave</th>
+                        <th className="py-2 font-normal text-right">Trials stay all year</th>
+                      </tr>
+                    </thead>
+                    <tbody className="text-gray-300">
+                      <tr className="border-t border-gray-800">
+                        <td className="py-2 pr-4">Current paying members (renewing)</td>
+                        <td className="py-2 pr-4 text-right">{money(s.renewingArr)}</td>
+                        <td className="py-2 text-right">{money(s.renewingArr)}</td>
+                      </tr>
+                      <tr className="border-t border-gray-800">
+                        <td className="py-2 pr-4">{s.trialsStayingMonthly} monthly trial{s.trialsStayingMonthly === 1 ? "" : "s"}</td>
+                        <td className="py-2 pr-4 text-right">× $4.99 = {money(s.trialsStayingMonthly * 4.99)}</td>
+                        <td className="py-2 text-right">× $59.88 = {money(s.trialsStayingMonthly * 59.88)}</td>
+                      </tr>
+                      <tr className="border-t border-gray-800">
+                        <td className="py-2 pr-4">{s.trialsStayingYearly} yearly trial{s.trialsStayingYearly === 1 ? "" : "s"}</td>
+                        <td className="py-2 pr-4 text-right">× $24.99 = {money(s.trialsStayingYearly * 24.99)}</td>
+                        <td className="py-2 text-right">× $24.99 = {money(s.trialsStayingYearly * 24.99)}</td>
+                      </tr>
+                      <tr className="border-t border-gray-700 text-white font-black text-base">
+                        <td className="py-2 pr-4">Total</td>
+                        <td className="py-2 pr-4 text-right">{money(s.projectedArr1Month)}</td>
+                        <td className="py-2 text-right">{money(s.projectedArr1Year)}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
             </div>
 
             <h2 className="text-xs uppercase tracking-widest text-gray-500 mb-3">Last {rangeLabel}</h2>
