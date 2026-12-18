@@ -139,6 +139,8 @@ export async function overview(days: number) {
       atRiskMrr: round(atRiskMrr),
       renewingArr: round(renewingArr),
       trialsStaying: trialMonthly + trialYearly,
+      trialsStayingMonthly: trialMonthly,
+      trialsStayingYearly: trialYearly,
       projectedArr1Month: round(projectedArr1Month),
       projectedArr1Year: round(projectedArr1Year),
       videos: num(t.videos),

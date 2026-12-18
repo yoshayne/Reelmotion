@@ -45,6 +45,8 @@ interface Overview {
     atRiskMrr: number;
     renewingArr: number;
     trialsStaying: number;
+    trialsStayingMonthly: number;
+    trialsStayingYearly: number;
     projectedArr1Month: number;
     projectedArr1Year: number;
     videos: number;
@@ -336,11 +338,11 @@ export default function AdminDashboard() {
                 sub="Payment failed, Stripe is retrying" icon={AlertTriangle} color="red" />
               <KPICard to={detail("signups", "all")} label="Free accounts" value={String(s.freeAccounts)}
                 sub={`${s.accounts} accounts in total`} icon={Users} color="purple" />
-              <KPICard to={detail("revenue")} label="Projected ARR · trials stay 1 month" value={money(s.projectedArr1Month)}
-                sub={`${money(s.renewingArr)} from renewing members + ${s.trialsStaying} trial${s.trialsStaying === 1 ? "" : "s"} paying once`}
+              <KPICard to={detail("revenue")} label="Next 12 months · trials pay once, then leave" value={money(s.projectedArr1Month)}
+                sub={`${money(s.renewingArr)} current members · ${s.trialsStayingMonthly} monthly trials × $4.99 · ${s.trialsStayingYearly} yearly trials × $24.99`}
                 icon={DollarSign} color="blue" />
-              <KPICard to={detail("revenue")} label="Projected ARR · trials stay 1 year" value={money(s.projectedArr1Year)}
-                sub={`${money(s.renewingArr)} from renewing members + ${s.trialsStaying} trial${s.trialsStaying === 1 ? "" : "s"} paying 12 months`}
+              <KPICard to={detail("revenue")} label="Next 12 months · trials stay all year" value={money(s.projectedArr1Year)}
+                sub={`${money(s.renewingArr)} current members · ${s.trialsStayingMonthly} monthly trials × $59.88 · ${s.trialsStayingYearly} yearly trials × $24.99`}
                 icon={DollarSign} color="green" />
             </div>
 
