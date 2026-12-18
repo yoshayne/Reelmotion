@@ -461,14 +461,22 @@ async function recordPayment(inv: Stripe.Invoice) {
   }
 
   const paidAtSec = inv.status_transitions?.paid_at ?? inv.created;
-  await query(
+  const insertPayment = (uid: number | null) => query(
     `INSERT INTO payments (stripe_invoice_id, stripe_subscription_id, user_id, customer_email, amount_cents,
        currency, billing_reason, is_trial_conversion, paid_at, tax_cents)
-     VALUES ($1, $2, (SELECT id FROM users WHERE id = $3::int), $4, $5, $6, $7, $8, $9, $10)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
      ON CONFLICT (stripe_invoice_id) DO NOTHING`,
-    [inv.id, subId, userId, email, inv.amount_paid, inv.currency ?? "usd", inv.billing_reason ?? null,
+    [inv.id, subId, uid, email, inv.amount_paid, inv.currency ?? "usd", inv.billing_reason ?? null,
       isConversion, new Date(paidAtSec * 1000).toISOString(), invoiceTaxCents(inv)]
   );
+  try {
+    await insertPayment(userId);
+  } catch (err) {
+    // 23503 = the linked account no longer exists; keep the payment, unlinked.
+    if ((err as { code?: string }).code !== "23503") throw err;
+    console.warn(`Payment ${inv.id}: account ${userId} not found, saved without an account link`);
+    await insertPayment(null);
+  }
 }
 
 async function syncStripePayments() {
