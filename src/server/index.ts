@@ -464,7 +464,7 @@ async function recordPayment(inv: Stripe.Invoice) {
   await query(
     `INSERT INTO payments (stripe_invoice_id, stripe_subscription_id, user_id, customer_email, amount_cents,
        currency, billing_reason, is_trial_conversion, paid_at, tax_cents)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+     VALUES ($1, $2, (SELECT id FROM users WHERE id = $3::int), $4, $5, $6, $7, $8, $9, $10)
      ON CONFLICT (stripe_invoice_id) DO NOTHING`,
     [inv.id, subId, userId, email, inv.amount_paid, inv.currency ?? "usd", inv.billing_reason ?? null,
       isConversion, new Date(paidAtSec * 1000).toISOString(), invoiceTaxCents(inv)]
